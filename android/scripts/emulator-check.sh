@@ -60,11 +60,16 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13; do adb shell "input tap 950 300; input t
 echo "--- online title"
 adb shell am force-stop $pkg
 adb shell am start -n $pkg/io.github.movieboxtui.android.MainActivity; sleep 15; shot home2
-adb shell input tap 190 900; sleep 12; shot details
+adb shell input tap 342 2230; sleep 3
+tap "Dramachi"; sleep 1
+adb shell "input tap 560 110; sleep 1; input text 'Squid%sGame'; input keyevent 66"; sleep 10; shot search
+tap "Squid Game" 1; sleep 10; shot details
 tap "Play"; sleep 30; shot online-portrait
-adb shell input swipe 540 1900 540 700 400; sleep 2; snap online-scrolled
+adb shell input swipe 540 1900 540 1100 400; sleep 2; shot online-scrolled
 adb shell input swipe 540 1900 540 900 400; sleep 2; shot online-scrolled2
-adb shell input tap 190 1500; sleep 30; shot after-similar-tap
+adb shell input tap 190 1500; sleep 25; shot after-similar-tap
+adb shell "input tap 540 300; sleep 0.7; input tap 1005 190"; sleep 2; snap online-menu
+adb shell input keyevent BACK; sleep 1; adb shell input keyevent BACK; sleep 2; snap back-in-app
 adb logcat -d > shots/logcat.txt
 grep -n "FATAL EXCEPTION\|ANR in" -A25 shots/logcat.txt | head -60
 adb shell "find /data/data/$pkg/files | head -40; cat /data/data/$pkg/files/moviebox/data/logs/*" | cut -c1-400 | tail -120
