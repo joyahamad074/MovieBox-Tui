@@ -1,18 +1,14 @@
-name: Key check
+name: Live check
 on:
   push:
     branches: [ci/emulator-check]
 permissions:
   contents: read
 jobs:
-  keycheck:
+  live:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
-    env:
-      A: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
-      B: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
-      C: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
-      D: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
-      E: ${{ vars.ANDROID_SIGNING_CERT_SHA256 != '' }}
+    timeout-minutes: 12
     steps:
-      - run: echo "RESULT keystore=$A password=$B alias=$C keypassword=$D fingerprint=$E"
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --all-features --locked --test tmp_live -- --nocapture
