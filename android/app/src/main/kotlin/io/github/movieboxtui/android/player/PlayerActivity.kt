@@ -196,6 +196,14 @@ class PlayerActivity : ComponentActivity() {
         // Released even if it is the same video, so it starts playing rather than staying paused.
         releasePlayer(save = true)
         playbackError.value = null
+        if (request.key != vm.request.key) {
+            // Another video picked in the app starts like any other, also when this one was full screen.
+            lifecycleScope.launch {
+                val portrait = (application as MovieBoxApplication).container.settings.current().openVideosInPortrait
+                if (portrait) pageSeen = true
+                if (portrait == fullscreen) actions.setFullscreen(!portrait)
+            }
+        }
         vm.load(request)
     }
 
