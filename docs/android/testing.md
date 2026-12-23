@@ -97,7 +97,7 @@ Be clear about these before relying on the app:
 | --- | --- |
 | Upstream `cargo fmt --check` | ✅ pass |
 | Upstream `cargo clippy --all-targets --all-features --locked -- -D warnings` | ✅ pass |
-| Upstream `cargo test --all-features --locked` (re-run 2026-12-23 for 0.2.0) | ✅ 631 passed, 0 failed, 14 ignored |
+| Upstream `cargo test --all-features --locked` (re-run 2026-12-23 for 0.2.0) | ✅ 632 passed, 0 failed, 14 ignored |
 | Adapter fmt / clippy `-D warnings` | ✅ pass |
 | Adapter tests (re-run 2026-12-23 for 0.2.0) | ✅ 69 + 30 passed |
 | Gradle `testDebugUnitTest` (GitHub Actions, 2026-12-23 for 0.2.0) | ✅ pass |
