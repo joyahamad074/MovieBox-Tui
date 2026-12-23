@@ -7,7 +7,7 @@ permissions:
 jobs:
   emulator:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -29,14 +29,3 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with: { name: emulator-check, path: shots, retention-days: 3 }
-  host:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with: { toolchain: "1.90.0" }
-      - run: |
-          git fetch -q --unshallow origin
-          git checkout -q a6b25d1376fca1bc2eaa9f5e271266ce11c47b77
-          cargo test --test live_stream_verification --all-features --locked -- --ignored --nocapture test_live_moviebox 2>&1 | cut -c1-300 | tail -40

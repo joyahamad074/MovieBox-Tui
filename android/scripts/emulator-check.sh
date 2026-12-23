@@ -39,24 +39,6 @@ adb shell settings put secure immersive_mode_confirmations confirmed
 for h in api6.aoneroom.com api3.aoneroom.com example.com; do adb shell "ping -c1 -W3 $h" 2>&1 | head -2; done
 adb logcat -c
 adb shell am start -n $pkg/io.github.movieboxtui.android.MainActivity; sleep 25; shot home
-echo "--- offline file"
-player "{\"kind\":\"LOCAL\",\"title\":\"Avengers: Endgame\",\"localUri\":\"$clip\"}"
-sleep 25; shot portrait
-adb shell input swipe 540 1900 540 900 400; sleep 2; snap page-scrolled
-adb shell input swipe 540 900 540 2100 300; sleep 1
-adb shell "input tap 540 300; sleep 0.7; input tap 1005 190"; sleep 2; snap menu
-adb shell input keyevent BACK; sleep 5
-adb shell "input tap 540 300; sleep 0.7; input tap 1012 658"; sleep 4; snap fullscreen
-adb shell input tap 1200 300; sleep 1; snap fullscreen-controls; sleep 5
-adb shell "input swipe 900 540 1500 540 1500" & sleep 1; snap swiping; wait %2 2>/dev/null; sleep 1
-adb shell input keyevent BACK; sleep 3; snap back-to-portrait
-adb emu sensor set acceleration 9.81:0:0; sleep 4; snap phone-sideways
-adb emu sensor set acceleration 0:9.81:0; sleep 4; snap phone-upright
-adb shell input swipe 540 560 540 180 250; sleep 4; snap swipe-up-fullscreen
-adb shell input keyevent BACK; sleep 4
-adb shell input keyevent HOME; sleep 4; snap pip
-player "{\"kind\":\"LOCAL\",\"title\":\"Breaking Bad\",\"localUri\":\"$clip\"}"; sleep 15; snap second-title
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13; do adb shell "input tap 950 300; input tap 950 300"; sleep 1.2; done; sleep 2; snap end-card
 echo "--- online title"
 adb shell am force-stop $pkg
 adb shell am start -n $pkg/io.github.movieboxtui.android.MainActivity; sleep 15; shot home2
@@ -70,6 +52,24 @@ adb shell input swipe 540 1900 540 900 400; sleep 2; shot online-scrolled2
 adb shell input tap 190 1500; sleep 25; shot after-similar-tap
 adb shell "input tap 540 300; sleep 0.7; input tap 1005 190"; sleep 2; snap online-menu
 adb shell input keyevent BACK; sleep 1; adb shell input keyevent BACK; sleep 2; snap back-in-app
+echo "--- offline file"
+player "{\"kind\":\"LOCAL\",\"title\":\"Avengers: Endgame\",\"localUri\":\"$clip\"}"
+sleep 25; shot portrait
+adb shell input swipe 540 1900 540 900 400; sleep 2; snap page-scrolled
+adb shell input swipe 540 900 540 2100 300; sleep 1
+adb shell "input tap 540 300; sleep 0.7; input tap 1005 190"; sleep 2; snap menu
+adb shell input tap 995 1280; sleep 6
+adb shell "input tap 540 300; sleep 0.7; input tap 1012 658"; sleep 4; snap fullscreen
+adb shell input tap 1200 300; sleep 1; snap fullscreen-controls; sleep 5
+adb shell "input swipe 900 540 1500 540 1500" & sleep 1; snap swiping; wait %2 2>/dev/null; sleep 1
+adb shell input keyevent BACK; sleep 3; snap back-to-portrait
+adb emu sensor set acceleration 9.81:0:0; sleep 4; snap phone-sideways
+adb emu sensor set acceleration 0:9.81:0; sleep 4; snap phone-upright
+adb shell input swipe 540 560 540 180 250; sleep 4; snap swipe-up-fullscreen
+adb shell input keyevent BACK; sleep 4
+adb shell input keyevent HOME; sleep 4; snap pip
+player "{\"kind\":\"LOCAL\",\"title\":\"Breaking Bad\",\"localUri\":\"$clip\"}"; sleep 15; snap second-title
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13; do adb shell "input tap 950 300; input tap 950 300"; sleep 1.2; done; sleep 2; snap end-card
 adb logcat -d > shots/logcat.txt
 grep -n "FATAL EXCEPTION\|ANR in" -A25 shots/logcat.txt | head -60
 adb shell "find /data/data/$pkg/files | head -40; cat /data/data/$pkg/files/moviebox/data/logs/*" | cut -c1-400 | tail -120
