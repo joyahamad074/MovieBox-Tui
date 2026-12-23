@@ -20,7 +20,7 @@ concurrency:
 jobs:
   publish:
     name: Publish
-    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease && !startsWith(github.event.release.tag_name, 'android-')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

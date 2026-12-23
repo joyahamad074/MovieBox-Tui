@@ -11,7 +11,7 @@ on:
       - "Cargo.lock"
       - ".github/workflows/android-build.yml"
   push:
-    branches: [main, feat/native-android-app, feat/portrait-player]
+    branches: [main, feat/native-android-app]
     paths:
       - "android/**"
       - "src/**"

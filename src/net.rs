@@ -45,8 +45,23 @@ fn fallback_config() -> ResolverConfig {
     ResolverConfig::from_name_servers(servers)
 }
 
+type SystemResolverBuilder =
+    hickory_resolver::ResolverBuilder<hickory_resolver::net::runtime::TokioRuntimeProvider>;
+
+/// Android has no resolver configuration to read: hickory asks the Java side for it and
+/// panics when no Android context was registered, as in Termux and in the Android app.
+#[cfg(target_os = "android")]
+fn system_resolver_builder() -> Result<SystemResolverBuilder, &'static str> {
+    Err("not available on Android")
+}
+
+#[cfg(not(target_os = "android"))]
+fn system_resolver_builder() -> Result<SystemResolverBuilder, hickory_resolver::net::NetError> {
+    TokioResolver::builder_tokio()
+}
+
 fn build_resolver() -> TokioResolver {
-    let mut builder = match TokioResolver::builder_tokio() {
+    let mut builder = match system_resolver_builder() {
         Ok(builder) => builder,
         Err(e) => {
             log::warn!(

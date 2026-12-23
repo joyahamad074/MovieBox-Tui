@@ -146,7 +146,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$KEYSTORE_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
-            echo "::error::Release signing secrets are not configured on the android-release environment."; exit 1
+            echo "::error::Release signing secrets are not configured. Run android/scripts/create-release-key.sh once."; exit 1
           fi
           tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
           keystore="$RUNNER_TEMP/release.jks"
