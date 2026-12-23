@@ -1,9 +1,26 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
+
+/// The API sends `false` or `[]` where a title has no cast or seasons; read those as `None`.
+fn none_if_other<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if matches!(&value, serde_json::Value::Null | serde_json::Value::Bool(_))
+        || value.as_array().is_some_and(Vec::is_empty)
+    {
+        return Ok(None);
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct DramachiSearchResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "none_if_other")]
     pub data: Option<Vec<DramachiSearchItem>>,
     #[serde(default)]
     pub last_page: Option<usize>,
@@ -28,11 +45,11 @@ pub struct DramachiSearchItem {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct DramachiTitleDetailsResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "none_if_other")]
     pub album: Option<Vec<DramachiAlbumItem>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "none_if_other")]
     pub cast: Option<Vec<DramachiCastMember>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "none_if_other")]
     pub seasons: Option<HashMap<String, DramachiSeasonGroup>>,
 }
 
@@ -70,7 +87,7 @@ pub struct DramachiCastMember {
 pub struct DramachiSeasonGroup {
     #[serde(default)]
     pub season_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "none_if_other")]
     pub versions: Option<Vec<DramachiSeasonVersion>>,
 }
 
@@ -86,7 +103,7 @@ pub struct DramachiSeasonVersion {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct DramachiEpisodeListResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "none_if_other")]
     pub episode_list: Option<Vec<DramachiEpisodeItem>>,
 }
 

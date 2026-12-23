@@ -109,3 +109,13 @@ fn test_dramachi_get_file_deserialization() {
         "o4nbr2fc.pdkvzojivp.xyz"
     );
 }
+
+#[test]
+fn missing_cast_and_seasons_are_not_an_error() {
+    let raw_json = r#"{"album":[{"id":"1","title":"Show"}],"cast":false,"seasons":[]}"#;
+    let resp: DramachiTitleDetailsResponse =
+        serde_json::from_str(raw_json).expect("deserialize title without cast");
+    assert_eq!(resp.album.expect("album").len(), 1);
+    assert!(resp.cast.is_none());
+    assert!(resp.seasons.is_none());
+}
