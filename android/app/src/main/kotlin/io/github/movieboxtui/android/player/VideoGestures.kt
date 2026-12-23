@@ -11,6 +11,11 @@ import kotlin.math.abs
  *   the full height of the screen spans the whole range; up raises, down lowers.
  * * Swipes starting near the top or bottom edge are ignored so the system's notification
  *   shade and gesture navigation keep working.
+ * * Horizontal swipe → scrub through the video; dragging across the whole width moves
+ *   [SCRUB_SPAN_MS]. The jump happens when the finger lifts.
+ * * Press and hold → [BOOST_SPEED] while held.
+ * * In portrait, where the video is small, a swipe up opens it full screen instead of changing
+ *   brightness or volume.
  * * Pinch out (zoom in) fills the screen by cropping; pinch in (zoom out) returns to Fit.
  */
 object VideoGestures {
@@ -24,6 +29,22 @@ object VideoGestures {
 
     const val ZOOM_IN = 1.15f
     const val ZOOM_OUT = 0.87f
+
+    const val SCRUB_SPAN_MS = 120_000L
+    const val BOOST_SPEED = 2f
+
+    /** Whether a drag of ([dx], [dy]) pixels is a scrub. */
+    fun isScrub(dx: Float, dy: Float, touchSlop: Float): Boolean = abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.5f
+
+    /** Where a drag of [dxPx] pixels from [startMs] lands. [durationMs] ≤ 0 means unknown. */
+    fun scrubTarget(startMs: Long, dxPx: Float, widthPx: Int, durationMs: Long): Long {
+        if (widthPx <= 0) return startMs
+        val target = (startMs + (dxPx / widthPx * SCRUB_SPAN_MS).toLong()).coerceAtLeast(0)
+        return if (durationMs > 0) target.coerceAtMost(durationMs) else target
+    }
+
+    /** A clear swipe up on the small portrait video. */
+    fun isSwipeUp(dx: Float, dy: Float, heightPx: Int): Boolean = -dy > heightPx * 0.25f && abs(dy) > abs(dx) * 1.5f
 
     fun levelFor(xFraction: Float): Level = if (xFraction < 0.5f) Level.BRIGHTNESS else Level.VOLUME
 

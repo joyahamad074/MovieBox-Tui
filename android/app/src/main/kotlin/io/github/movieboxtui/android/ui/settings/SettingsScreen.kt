@@ -126,6 +126,8 @@ fun SettingsScreen(onBack: () -> Unit, onNetwork: () -> Unit, onFtpServers: () -
             ChoiceRow("Default speed", settings.defaultPlaybackSpeed, listOf(0.75f, 1f, 1.25f, 1.5f, 2f), { "${it}×" }) { v -> update { it.copy(defaultPlaybackSpeed = v) } }
             SwitchRow("Resume where you left off", checked = settings.resumePlayback) { v -> update { it.copy(resumePlayback = v) } }
             SwitchRow("Play next episode automatically", checked = settings.autoPlayNextEpisode) { v -> update { it.copy(autoPlayNextEpisode = v) } }
+            SwitchRow("Play a similar title after a movie", "Starts after a short countdown that you can cancel", settings.autoPlaySimilar) { v -> update { it.copy(autoPlaySimilar = v) } }
+            SwitchRow("Open videos in portrait", "Details and similar titles show below the video", settings.openVideosInPortrait) { v -> update { it.copy(openVideosInPortrait = v) } }
             SwitchRow("Prefer an external player", "Open streams in VLC, MX Player or mpv when installed", settings.preferExternalPlayer) { v -> update { it.copy(preferExternalPlayer = v) } }
 
             SettingsGroup("Downloads")

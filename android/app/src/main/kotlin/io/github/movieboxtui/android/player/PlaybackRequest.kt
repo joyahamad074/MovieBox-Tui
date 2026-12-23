@@ -41,6 +41,10 @@ data class PlaybackRequest(
 ) {
     enum class Kind { TITLE, URL, FTP, LOCAL }
 
+    /** Identifies what is playing: the same for every quality and subtitle of one video. */
+    val key: String
+        get() = listOf(kind, provider, id, season, episode, url, ftpServerId, ftpPath, localUri).joinToString("|")
+
     private val episodeIndex: Int
         get() = if (series) episodes.indexOfFirst { it.season == season && it.episode == episode } else -1
 
@@ -57,6 +61,24 @@ data class PlaybackRequest(
         streamHandle = null,
         subtitle = episodeLabel(ref.season, ref.episode, ref.title),
     )
+
+    /**
+     * Where to start a series opened without an episode: where [last] was left, the one after it
+     * when it was finished, otherwise the first.
+     */
+    fun startingEpisode(last: EpisodeRef?, finished: Boolean): EpisodeRef {
+        val first = episodes.firstOrNull() ?: EpisodeRef(1, 1)
+        val index = episodes.indexOfFirst { it.season == last?.season && it.episode == last.episode }
+        return when {
+            index < 0 -> first
+            finished -> episodes.getOrNull(index + 1) ?: first
+            else -> episodes[index]
+        }
+    }
+
+    /** The same title from its provider; a downloaded file only holds one episode. */
+    fun streaming(): PlaybackRequest =
+        if (kind == Kind.LOCAL) copy(kind = Kind.TITLE, localUri = null, localSubtitle = null, subtitle = null) else this
 
     fun toIntent(context: Context): Intent =
         Intent(context, PlayerActivity::class.java).putExtra(EXTRA, json.encodeToString(serializer(), this))

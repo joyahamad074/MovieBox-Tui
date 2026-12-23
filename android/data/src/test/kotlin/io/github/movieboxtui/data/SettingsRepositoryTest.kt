@@ -40,5 +40,12 @@ class SettingsRepositoryTest {
         assertEquals(VideoFit.FIT, repo.current().videoFit)
         repo.update { it.copy(videoFit = VideoFit.CROP) }
         assertEquals(VideoFit.CROP, repo.current().videoFit)
+
+        // Player page choices are remembered too.
+        repo.update { it.copy(openVideosInPortrait = false, autoPlaySimilar = true, subtitleScale = 1.5f) }
+        val player = repo.current()
+        assertEquals(false, player.openVideosInPortrait)
+        assertEquals(true, player.autoPlaySimilar)
+        assertEquals(1.5f, player.subtitleScale)
     }
 }

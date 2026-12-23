@@ -1,127 +1,148 @@
 package io.github.movieboxtui.android.player
 
-import android.app.Activity
-import android.content.Intent
+import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Rational
-import android.view.MotionEvent
-import android.view.ScaleGestureDetector
-import android.view.View
-import android.view.ViewConfiguration
+import android.view.OrientationEventListener
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.filled.AspectRatio
-import androidx.compose.material.icons.filled.BrightnessMedium
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.filled.ClosedCaption
-import androidx.compose.material.icons.filled.FastForward
-import androidx.compose.material.icons.filled.FastRewind
-import androidx.compose.material.icons.filled.HighQuality
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.PictureInPictureAlt
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.geometry.Rect
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import io.github.movieboxtui.android.MovieBoxApplication
 import io.github.movieboxtui.android.ui.theme.MovieBoxTheme
+import io.github.movieboxtui.core.ffi.StreamOption
+import io.github.movieboxtui.core.ffi.SubtitleTrack
+import io.github.movieboxtui.data.settings.AppSettings
+import io.github.movieboxtui.data.settings.ThemeMode
+import io.github.movieboxtui.data.settings.VideoFit
 import io.github.movieboxtui.player.MediaItems
-import io.github.movieboxtui.data.repo.userMessage
+import io.github.movieboxtui.player.PlaybackSpec
+import io.github.movieboxtui.player.PlayerPreferences
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import io.github.movieboxtui.data.settings.VideoFit
-import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Full-screen Media3 player. Owns the ExoPlayer and MediaSession so they follow the
- * Activity lifecycle; [PlayerViewModel] decides what to play.
+ * The watch screen: the video on top with details and similar titles below, or the video alone
+ * in full screen. Owns the ExoPlayer and MediaSession so they follow the Activity lifecycle;
+ * [PlayerViewModel] decides what to play, [PlayerPageViewModel] fills the page, and
+ * [PlayerOrientation] decides which way up the phone's screen is.
  */
 @OptIn(UnstableApi::class)
 class PlayerActivity : ComponentActivity() {
     private lateinit var vm: PlayerViewModel
+    private lateinit var pageVm: PlayerPageViewModel
     private var player: ExoPlayer? = null
     private var session: MediaSession? = null
     private var loadedVersion = -1
+
+    /** [PlaybackRequest.key] of what [player] holds; its position belongs to nothing else. */
+    private var boundKey: String? = null
     private val inPip = mutableStateOf(false)
+
     /** What the UI and media session drive: the ExoPlayer wrapped for episode navigation. */
     private val playerState = mutableStateOf<Player?>(null)
     private val playbackError = mutableStateOf<String?>(null)
+    private val locked = mutableStateOf(false)
+    private var boosting = false
     private val screenOn by lazy { KeepScreenOn(window) }
+
+    // ---- which way up ---------------------------------------------------------------------
+
+    private var orientation = PlayerOrientation()
+    private val configuration = mutableStateOf<Configuration?>(null)
+    private val multiWindow = mutableStateOf(false)
+
+    /** Full screen where turning the screen isn't an option: tablets and split screen. */
+    private val chosenFullscreen = mutableStateOf(false)
+    private val freeWindow by derivedStateOf {
+        multiWindow.value || (configuration.value?.smallestScreenWidthDp ?: 0) >= LARGE_SCREEN_DP
+    }
+    private val fullscreen by derivedStateOf {
+        if (freeWindow) chosenFullscreen.value else configuration.value?.orientation == Configuration.ORIENTATION_LANDSCAPE
+    }
+
+    /** Back leaves the player straight from full screen if that is how the video was opened. */
+    private var pageSeen = true
+    private val angle by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                if (!freeWindow && !locked.value && orientation.onAngle(degrees, autoRotateOn())) applyOrientation()
+            }
+        }
+    }
+    private var videoBounds: Rect? = null
+
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val request = PlaybackRequest.from(intent) ?: run { finish(); return }
         val container = (application as MovieBoxApplication).container
-        vm = ViewModelProvider(this, viewModelFactory { initializer { PlayerViewModel(container, request) } })[PlayerViewModel::class.java]
-        hideSystemBars()
+        val factory = viewModelFactory {
+            initializer { PlayerViewModel(container, request) }
+            initializer { PlayerPageViewModel(container) }
+        }
+        val models = ViewModelProvider(this, factory)
+        vm = models[PlayerViewModel::class.java]
+        pageVm = models[PlayerPageViewModel::class.java]
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        configuration.value = Configuration(resources.configuration)
+        multiWindow.value = isInMultiWindowMode
+        applyOrientation()
+        lifecycleScope.launch {
+            if (!container.settings.current().openVideosInPortrait) {
+                pageSeen = false
+                chosenFullscreen.value = true
+                orientation = PlayerOrientation(startInPortrait = false)
+                applyOrientation()
+            }
+        }
         setContent {
-            MovieBoxTheme {
+            val settings by container.settings.settings.collectAsState(initial = AppSettings())
+            // The page sits under a video, so it stays dark even when the rest follows the system.
+            MovieBoxTheme(if (settings.theme == ThemeMode.AMOLED) ThemeMode.AMOLED else ThemeMode.DARK) {
                 val ui by vm.ui.collectAsState()
+                val playing by vm.requests.collectAsState()
+                val endCard by vm.endCard.collectAsState()
+                val sleep by vm.sleepTimer.collectAsState()
+                val page by pageVm.state.collectAsState()
+                LaunchedEffect(playing.key) {
+                    // Something else was opened: the old video must not keep playing under it.
+                    if (boundKey != null && boundKey != playing.key) releasePlayer(save = false)
+                }
+                LaunchedEffect(playing) { pageVm.show(playing) }
+                LaunchedEffect(page.similar) { vm.offerNext(page.similar.related.firstOrNull()) }
                 LaunchedEffect(ui.version, ui.spec) {
                     val spec = ui.spec ?: return@LaunchedEffect
                     if (ui.version != loadedVersion) {
@@ -132,52 +153,182 @@ class PlayerActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     while (true) {
                         delay(10_000)
-                        player?.takeIf { it.isPlaying }?.let { vm.onProgress(it.currentPosition, it.duration) }
+                        if (player?.isPlaying == true) saveProgress()
                     }
                 }
+                LaunchedEffect(Unit) { vm.pauseRequests.collect { player?.pause() } }
+                LaunchedEffect(fullscreen, inPip.value) {
+                    if (inPip.value) return@LaunchedEffect
+                    // Opening sideways, the screen is still upright for a moment; that isn't the page.
+                    if (!fullscreen && (freeWindow || orientation.hold != PlayerOrientation.Hold.LANDSCAPE)) pageSeen = true
+                    showSystemBars(!fullscreen)
+                }
+                BackHandler(enabled = fullscreen) { actions.back() }
                 PlayerScreen(
                     ui = ui,
                     player = playerState.value,
                     inPip = inPip.value,
+                    fullscreen = fullscreen,
+                    locked = locked.value,
                     playbackError = playbackError.value,
-                    onBack = { finish() },
-                    onPip = ::enterPip,
-                    onExternal = ::openExternal,
-                    onQuality = { option -> vm.selectStream(option, player?.currentPosition ?: 0) },
-                    onSubtitle = { track -> vm.selectSubtitle(track, player?.currentPosition ?: 0) },
-                    onRetry = { playbackError.value = null; vm.load(vm.request) },
-                    onConsumeMessage = vm::consumeMessage,
-                    onFit = vm::setVideoFit,
-                    onStreamInfo = vm::streamInfo,
-                )
+                    endCard = endCard,
+                    sleepTimer = sleep,
+                    actions = actions,
+                    onVideoBounds = ::onVideoBounds,
+                ) { openMenu ->
+                    WatchPage(
+                        request = playing,
+                        subtitle = ui.spec?.subtitle ?: playing.subtitle,
+                        state = page,
+                        sleepTimer = sleep,
+                        actions = remember(openMenu) { pageActions(openMenu) },
+                    )
+                }
             }
         }
     }
 
-    private fun bind(spec: io.github.movieboxtui.player.PlaybackSpec, prefs: io.github.movieboxtui.player.PlayerPreferences) {
+    /** Opened again from outside (another title while in picture-in-picture). */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val request = PlaybackRequest.from(intent) ?: return
+        setIntent(intent)
+        // Released even if it is the same video, so it starts playing rather than staying paused.
+        releasePlayer(save = true)
+        playbackError.value = null
+        vm.load(request)
+    }
+
+    private fun pageActions(openMenu: OpenMenu) = WatchPageActions(
+        onFavorite = pageVm::toggleFavorite,
+        onDownload = {
+            askForNotifications()
+            pageVm.download(vm.ui.value.currentStream)
+        },
+        onSleepTimer = { openMenu(MenuPage.SLEEP) },
+        onMore = { openMenu(MenuPage.MAIN) },
+        onSeason = pageVm::selectSeason,
+        onEpisode = { ref ->
+            playbackError.value = null
+            vm.playListedEpisode(ref, pageVm.state.value.episodes, currentPosition(), currentDuration())
+        },
+        onTitle = { card -> leaveFor { vm.openTitle(card) } },
+        onChannel = { channel ->
+            pageVm.markWatched(channel)
+            leaveFor {
+                vm.load(vm.request.copy(title = channel.name, subtitle = channel.group, url = channel.streamUrl, channelId = channel.id))
+            }
+        },
+        onRetry = pageVm::retry,
+        onConsumeMessage = pageVm::consumeMessage,
+    )
+
+    private fun leaveFor(open: () -> Unit) {
+        saveProgress()
+        playbackError.value = null
+        open()
+    }
+
+    private val actions = object : PlayerActions {
+        override fun back() {
+            if (fullscreen && pageSeen) setFullscreen(false) else close()
+        }
+
+        override fun close() = finish()
+
+        override fun setFullscreen(fullscreen: Boolean) {
+            chosenFullscreen.value = fullscreen
+            orientation.choose(landscape = fullscreen)
+            applyOrientation()
+        }
+
+        override fun setLocked(locked: Boolean) {
+            this@PlayerActivity.locked.value = locked
+            applyOrientation()
+        }
+
+        override fun pip() = enterPip()
+        override fun openExternal() = this@PlayerActivity.openExternal()
+        override fun retry() {
+            releasePlayer(save = false)
+            playbackError.value = null
+            vm.load(vm.request)
+        }
+
+        override fun selectQuality(option: StreamOption) = vm.selectStream(option, currentPosition())
+        override fun selectSubtitle(track: SubtitleTrack?) = vm.selectSubtitle(track, currentPosition())
+        override fun setSubtitleScale(scale: Float) = vm.setSubtitleScale(scale)
+        override fun setSubtitleOffset(offsetMs: Long) = vm.setSubtitleOffset(offsetMs) { currentPosition() }
+        override fun setSpeed(speed: Float) {
+            vm.onSpeedChanged(speed)
+            player?.setPlaybackSpeed(speed)
+        }
+
+        override fun boost(on: Boolean) {
+            boosting = on
+            player?.setPlaybackSpeed(if (on) VideoGestures.BOOST_SPEED else vm.ui.value.preferences.playbackSpeed)
+        }
+
+        override fun setFit(fit: VideoFit) = vm.setVideoFit(fit)
+        override fun setSleepTimer(timer: SleepTimer) = vm.setSleepTimer(timer)
+        override fun replay() {
+            vm.dismissEndCard()
+            player?.run {
+                seekTo(0)
+                play()
+            }
+        }
+
+        override fun playNext() = vm.playNext()
+        override fun cancelCountdown() = vm.cancelCountdown()
+        override fun consumeMessage() = vm.consumeMessage()
+        override suspend fun streamInfo() = vm.streamInfo()
+    }
+
+    // ---- playback ---------------------------------------------------------------------------
+
+    private fun currentPosition() = player?.currentPosition ?: 0
+    private fun currentDuration() = player?.duration ?: 0
+
+    /** Saves the position, unless the player still holds something other than what is open. */
+    private fun saveProgress(positionMs: Long = currentPosition()) {
+        if (player != null && boundKey == vm.request.key) vm.onProgress(positionMs, currentDuration())
+    }
+
+    private fun bind(spec: PlaybackSpec, prefs: PlayerPreferences) {
         playbackError.value = null
         val container = (application as MovieBoxApplication).container
-        releasePlayer(saveProgress = false)
+        // A new quality or subtitle must not start a video that was paused.
+        val stayPaused = player?.playWhenReady == false && boundKey == vm.request.key
+        releasePlayer(save = false)
         val exo = container.playerFactory.create(spec, prefs)
+        boundKey = vm.request.key
         exo.addListener(screenOn)
         exo.addListener(object : Player.Listener {
+            private val current get() = player === exo && boundKey == vm.request.key
+
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                 // Save right after a seek, so skipping ahead and leaving keeps the new position.
-                if (reason == Player.DISCONTINUITY_REASON_SEEK) vm.onProgress(newPosition.positionMs, exo.duration)
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) saveProgress(newPosition.positionMs)
             }
 
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED) {
-                    val handled = vm.onEnded(exo.duration)
-                    if (!handled) finish()
+                if (state != Player.STATE_ENDED || !current) return
+                val goesOn = vm.onEnded(exo.duration)
+                // The small picture-in-picture window has no buttons for the end card.
+                if (inPip.value) {
+                    if (!goesOn) finish() else if (vm.endCard.value != null) vm.playNext()
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (!isPlaying) vm.onProgress(exo.currentPosition, exo.duration)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    setPictureInPictureParams(pipParams(autoEnter = isPlaying))
-                }
+                if (isPlaying && current) vm.dismissEndCard()
+                if (!isPlaying && exo.playbackState != Player.STATE_ENDED) saveProgress()
+                updatePipParams(isPlaying)
+            }
+
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                if (!boosting) vm.onSpeedChanged(playbackParameters.speed)
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -198,7 +349,7 @@ class PlayerActivity : ComponentActivity() {
         })
         exo.setMediaItem(MediaItems.build(spec), spec.startPositionMs)
         exo.prepare()
-        exo.playWhenReady = true
+        exo.playWhenReady = !stayPaused
         val ui = vm.ui.value
         val controls = EpisodeAwarePlayer(
             exo,
@@ -212,26 +363,16 @@ class PlayerActivity : ComponentActivity() {
         session = MediaSession.Builder(this, controls).setId("moviebox-${System.nanoTime()}").build()
     }
 
-    private fun pipParams(autoEnter: Boolean): PictureInPictureParams {
-        val builder = PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9))
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setAutoEnterEnabled(autoEnter).setSeamlessResizeEnabled(true)
-        return builder.build()
-    }
-
-    private fun enterPip() {
-        if (packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-            runCatching { enterPictureInPictureMode(pipParams(autoEnter = true)) }
-        }
-    }
-
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && player?.isPlaying == true) enterPip()
-    }
-
-    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
-        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        inPip.value = isInPictureInPictureMode
+    private fun releasePlayer(save: Boolean) {
+        if (save) saveProgress()
+        screenOn.apply(false)
+        session?.release()
+        session = null
+        player?.release()
+        player = null
+        boundKey = null
+        boosting = false
+        playerState.value = null
     }
 
     private fun openExternal() {
@@ -244,406 +385,116 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private fun hideSystemBars() {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            hide(WindowInsetsCompat.Type.systemBars())
-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    /** Asked the first time a download is queued (Android 13+), as in the rest of the app. */
+    private fun askForNotifications() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    // ---- window -------------------------------------------------------------------------------
+
+    private fun autoRotateOn() = Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
+
+    private fun applyOrientation() {
+        requestedOrientation = when {
+            locked.value -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            freeWindow -> ActivityInfo.SCREEN_ORIENTATION_USER
+            else -> when (orientation.hold) {
+                PlayerOrientation.Hold.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                PlayerOrientation.Hold.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                PlayerOrientation.Hold.FOLLOW_PHONE -> ActivityInfo.SCREEN_ORIENTATION_USER
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // The picture-in-picture window's own size says nothing about the screen.
+        if (isInPictureInPictureMode) return
+        val wasFree = freeWindow
+        configuration.value = Configuration(newConfig)
+        multiWindow.value = isInMultiWindowMode
+        // Folded, unfolded or put in split screen: other rules apply from here.
+        if (wasFree != freeWindow) applyOrientation()
+    }
+
+    private fun showSystemBars(show: Boolean) {
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (show) show(WindowInsetsCompat.Type.systemBars()) else hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    // ---- picture in picture --------------------------------------------------------------------
+
+    private fun pipParams(autoEnter: Boolean): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9))
+        // Shrinks from where the video is, not from the whole page.
+        videoBounds?.let { builder.setSourceRectHint(android.graphics.Rect(it.left.roundToInt(), it.top.roundToInt(), it.right.roundToInt(), it.bottom.roundToInt())) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setAutoEnterEnabled(autoEnter).setSeamlessResizeEnabled(true)
+        return builder.build()
+    }
+
+    private fun updatePipParams(playing: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) runCatching { setPictureInPictureParams(pipParams(autoEnter = playing)) }
+    }
+
+    private fun onVideoBounds(bounds: Rect) {
+        if (inPip.value || bounds == videoBounds || bounds.isEmpty) return
+        videoBounds = bounds
+        updatePipParams(player?.isPlaying == true)
+    }
+
+    private fun enterPip() {
+        if (packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            runCatching { enterPictureInPictureMode(pipParams(autoEnter = true)) }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && player?.isPlaying == true) enterPip()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip.value = isInPictureInPictureMode
+        if (!isInPictureInPictureMode) {
+            configuration.value = Configuration(newConfig)
+            multiWindow.value = isInMultiWindowMode
+        }
+    }
+
+    // ---- lifecycle -------------------------------------------------------------------------------
+
+    override fun onStart() {
+        super.onStart()
+        if (angle.canDetectOrientation()) angle.enable()
     }
 
     override fun onStop() {
         super.onStop()
-        if (!isInPictureInPictureMode) {
-            player?.let { vm.onProgress(it.currentPosition, it.duration); it.pause() }
+        angle.disable()
+        if (!isInPictureInPictureMode && ::vm.isInitialized) {
+            // Nothing may start by itself while the player is out of sight.
+            vm.cancelCountdown()
+            saveProgress()
+            player?.pause()
         }
     }
 
     override fun onDestroy() {
-        releasePlayer(saveProgress = true)
+        if (::vm.isInitialized) releasePlayer(save = true)
         super.onDestroy()
     }
 
-    private fun releasePlayer(saveProgress: Boolean) {
-        player?.let { if (saveProgress) vm.onProgress(it.currentPosition, it.duration) }
-        screenOn.apply(false)
-        session?.release()
-        session = null
-        player?.release()
-        player = null
-        playerState.value = null
+    private companion object {
+        /** From this width up Android ignores orientation requests, and turning isn't needed. */
+        const val LARGE_SCREEN_DP = 600
     }
-}
-
-@OptIn(UnstableApi::class)
-@Composable
-private fun PlayerScreen(
-    ui: PlayerUi,
-    player: Player?,
-    inPip: Boolean,
-    playbackError: String?,
-    onBack: () -> Unit,
-    onPip: () -> Unit,
-    onExternal: () -> Unit,
-    onQuality: (io.github.movieboxtui.core.ffi.StreamOption) -> Unit,
-    onSubtitle: (io.github.movieboxtui.core.ffi.SubtitleTrack?) -> Unit,
-    onRetry: () -> Unit,
-    onConsumeMessage: () -> Unit,
-    onFit: (VideoFit) -> Unit,
-    onStreamInfo: suspend () -> Result<List<String>>,
-) {
-    var controlsVisible by remember { mutableStateOf(true) }
-    val context = LocalContext.current
-    val levels = remember(context) { (context as? Activity)?.let(::PlayerLevels) }
-    DisposableEffect(levels) { onDispose { levels?.resetBrightness() } }
-    var levelFeedback by remember { mutableStateOf<Pair<VideoGestures.Level, Float>?>(null) }
-    var levelFeedbackKey by remember { mutableIntStateOf(0) }
-    var fitLabel by remember { mutableStateOf<String?>(null) }
-    var fitLabelKey by remember { mutableIntStateOf(0) }
-    val currentFit by rememberUpdatedState(ui.videoFit)
-    val changeFit: (VideoFit) -> Unit = { fit ->
-        onFit(fit)
-        fitLabel = VideoGestures.label(fit)
-        fitLabelKey++
-    }
-    val currentChangeFit by rememberUpdatedState(changeFit)
-    var locked by remember { mutableStateOf(false) }
-    val gestures = remember { TapSeekGestures() }
-    var seekFeedback by remember { mutableStateOf<TapSeekGestures.Action.Seek?>(null) }
-    var seekFeedbackKey by remember { mutableIntStateOf(0) }
-    val currentPlayer by rememberUpdatedState(player)
-    val canSeek by rememberUpdatedState(ui.seekable)
-    var qualityMenu by remember { mutableStateOf(false) }
-    var streamInfo by remember { mutableStateOf<StreamInfoState?>(null) }
-    val infoScope = rememberCoroutineScope()
-    var subtitleMenu by remember { mutableStateOf(false) }
-    LaunchedEffect(ui.message) {
-        if (ui.message != null) {
-            delay(6_000)
-            onConsumeMessage()
-        }
-    }
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(
-            factory = { context ->
-                PlayerView(context).apply {
-                    setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility -> controlsVisible = visibility == View.VISIBLE })
-                    handleGestures(
-                        gestures,
-                        player = { currentPlayer },
-                        seekable = { canSeek },
-                        onSeek = { feedback -> seekFeedback = feedback; seekFeedbackKey++ },
-                        levels = levels,
-                        onLevel = { level, value -> levelFeedback = level to value; levelFeedbackKey++ },
-                        fit = { currentFit },
-                        onFit = { fit -> currentChangeFit(fit) },
-                    )
-                }
-            },
-            update = { view ->
-                view.player = player
-                view.resizeMode = when (ui.videoFit) {
-                    VideoFit.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    VideoFit.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                    VideoFit.CROP -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                }
-                if (locked) view.hideController()
-                view.useController = !inPip && !locked
-                view.setShowFastForwardButton(ui.seekable)
-                view.setShowRewindButton(ui.seekable)
-                // One subtitle button only: the top bar's menu when the provider offers
-                // subtitles, otherwise the player's own button for subtitles inside the file.
-                view.setShowSubtitleButton(ui.subtitles.isEmpty())
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
-        seekFeedback?.takeIf { !inPip }?.let { feedback ->
-            LaunchedEffect(seekFeedbackKey) {
-                delay(gestures.streakWindowMs + 200)
-                seekFeedback = null
-            }
-            SeekIndicator(feedback, Modifier.align(if (feedback.zone == TapSeekGestures.Zone.LEFT) Alignment.CenterStart else Alignment.CenterEnd))
-        }
-        levelFeedback?.takeIf { !inPip }?.let { (level, value) ->
-            LaunchedEffect(levelFeedbackKey) {
-                delay(800)
-                levelFeedback = null
-            }
-            LevelIndicator(level, value, Modifier.align(Alignment.TopCenter).padding(top = 72.dp))
-        }
-        fitLabel?.takeIf { !inPip }?.let { label ->
-            LaunchedEffect(fitLabelKey) {
-                delay(1_200)
-                fitLabel = null
-            }
-            Text(label, color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.align(Alignment.Center).background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(8.dp)).padding(horizontal = 16.dp, vertical = 8.dp))
-        }
-        if (ui.loading) CircularProgressIndicator(Modifier.align(Alignment.Center))
-        val error = ui.error ?: playbackError
-        if (error != null && !inPip) {
-            Column(
-                Modifier.align(Alignment.Center).padding(32.dp).background(Color.Black.copy(alpha = 0.8f)).padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(error, color = Color.White)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onRetry) { Text("Retry") }
-                    if (ui.spec != null) OutlinedButton(onClick = onExternal) { Text("External player") }
-                    OutlinedButton(onClick = onBack) { Text("Close") }
-                }
-            }
-        }
-        if (locked && !inPip) {
-            LockedOverlay(onUnlock = { locked = false })
-        }
-        if (controlsVisible && !inPip && !locked) {
-            Row(
-                Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.45f)).padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White) }
-                IconButton(onClick = { locked = true }) { Icon(Icons.Filled.Lock, "Lock screen", tint = Color.White) }
-                Column(Modifier.weight(1f)) {
-                    Text(ui.spec?.title ?: "", color = Color.White, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    ui.spec?.subtitle?.let { Text(it, color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.bodySmall, maxLines = 1) }
-                }
-                if (ui.subtitles.isNotEmpty()) {
-                    Box {
-                        IconButton(onClick = { subtitleMenu = true }) { Icon(Icons.Filled.ClosedCaption, "Subtitles", tint = Color.White) }
-                        DropdownMenu(expanded = subtitleMenu, onDismissRequest = { subtitleMenu = false }) {
-                            DropdownMenuItem(text = { Text("Off") }, onClick = { subtitleMenu = false; onSubtitle(null) })
-                            val labels = PlayerViewModel.menuLabels(ui.subtitles.map { it.label })
-                            ui.subtitles.forEachIndexed { index, track ->
-                                DropdownMenuItem(
-                                    text = { Text(labels[index] + if (track == ui.activeSubtitle) "  ✓" else "") },
-                                    onClick = { subtitleMenu = false; onSubtitle(track) },
-                                )
-                            }
-                        }
-                    }
-                }
-                if (ui.streams.size > 1) {
-                    Box {
-                        IconButton(onClick = { qualityMenu = true }) { Icon(Icons.Filled.HighQuality, "Quality", tint = Color.White) }
-                        DropdownMenu(expanded = qualityMenu, onDismissRequest = { qualityMenu = false }) {
-                            ui.streams.forEach { option ->
-                                DropdownMenuItem(
-                                    text = { Text(StreamChoice.menuLabel(option, ui.samples) + if (option.handle == ui.currentStream?.handle) "  ✓" else "") },
-                                    onClick = { qualityMenu = false; onQuality(option) },
-                                )
-                            }
-                        }
-                    }
-                }
-                IconButton(onClick = {
-                    streamInfo = StreamInfoState.Loading
-                    infoScope.launch {
-                        streamInfo = onStreamInfo().fold(
-                            { StreamInfoState.Ready(it) },
-                            { StreamInfoState.Failed(it.userMessage()) },
-                        )
-                    }
-                }) { Icon(Icons.Outlined.Info, "Stream info", tint = Color.White) }
-                IconButton(onClick = { changeFit(VideoGestures.nextFit(ui.videoFit)) }) {
-                    Icon(Icons.Filled.AspectRatio, "Video size: ${VideoGestures.label(ui.videoFit)}", tint = Color.White)
-                }
-                IconButton(onClick = onExternal) { Icon(Icons.AutoMirrored.Filled.OpenInNew, "Open in external player", tint = Color.White) }
-                IconButton(onClick = onPip) { Icon(Icons.Filled.PictureInPictureAlt, "Picture in picture", tint = Color.White) }
-            }
-        }
-        streamInfo?.takeIf { !inPip }?.let { state -> StreamInfoDialog(state, onDismiss = { streamInfo = null }) }
-        ui.message?.takeIf { !inPip }?.let {
-            Text(it, color = Color.White, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 96.dp).background(Color.Black.copy(alpha = 0.7f)).padding(10.dp))
-        }
-    }
-}
-
-/**
- * Touch handling for the video surface (taps on the controller's own buttons and seek bar never
- * reach it):
- *
- * * taps go through [TapSeekGestures] — double-tap a side to seek (each further tap adds 10 s),
- *   double-tap the middle to play/pause, single tap to show/hide the controls;
- * * vertical swipes change brightness (left half) or volume (right half), see [VideoGestures];
- * * pinching switches between Fit and Crop.
- *
- * Nothing reacts while the controller is disabled (screen lock, picture-in-picture).
- */
-@OptIn(UnstableApi::class)
-private fun PlayerView.handleGestures(
-    gestures: TapSeekGestures,
-    player: () -> Player?,
-    seekable: () -> Boolean,
-    onSeek: (TapSeekGestures.Action.Seek) -> Unit,
-    levels: PlayerLevels?,
-    onLevel: (VideoGestures.Level, Float) -> Unit,
-    fit: () -> VideoFit,
-    onFit: (VideoFit) -> Unit,
-) {
-    val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
-    val longPress = ViewConfiguration.getLongPressTimeout().toLong()
-    val singleTap = Runnable { performClick() }
-    var downX = 0f
-    var downY = 0f
-    var downAt = 0L
-    var multiTouch = false
-    var swipe: VideoGestures.Level? = null
-    var swipeAnchorY = 0f
-    var swipeStart = 0f
-    var pinchScale = 1f
-    val pinch = ScaleGestureDetector(
-        context,
-        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                pinchScale = 1f
-                return useController
-            }
-
-            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                pinchScale *= detector.scaleFactor
-                return true
-            }
-
-            override fun onScaleEnd(detector: ScaleGestureDetector) {
-                val next = VideoGestures.fitAfterPinch(fit(), pinchScale)
-                if (next != fit()) onFit(next)
-            }
-        },
-    )
-    setOnTouchListener { view, event ->
-        pinch.onTouchEvent(event)
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                downX = event.x
-                downY = event.y
-                downAt = event.eventTime
-                multiTouch = false
-                swipe = null
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                multiTouch = true
-                swipe = null
-                view.removeCallbacks(singleTap)
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (!multiTouch && useController && levels != null && view.height > 0) {
-                    val active = swipe
-                    if (active == null) {
-                        if (VideoGestures.isLevelSwipe(event.x - downX, event.y - downY, touchSlop, downY / view.height)) {
-                            val level = VideoGestures.levelFor(downX / view.width.coerceAtLeast(1))
-                            swipe = level
-                            swipeAnchorY = event.y
-                            swipeStart = levels.get(level)
-                            view.removeCallbacks(singleTap)
-                        }
-                    } else {
-                        val value = levels.set(active, VideoGestures.level(swipeStart, event.y - swipeAnchorY, view.height))
-                        onLevel(active, value)
-                    }
-                }
-            }
-            MotionEvent.ACTION_UP -> {
-                val wasGesture = multiTouch || swipe != null
-                swipe = null
-                val isTap = !wasGesture && event.eventTime - downAt < longPress && hypot(event.x - downX, event.y - downY) < touchSlop
-                if (isTap && view.width > 0 && useController) {
-                    view.removeCallbacks(singleTap)
-                    val p = player()
-                    val canSeek = seekable() && p != null &&
-                        p.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM) && !p.isCurrentMediaItemLive
-                    val result = gestures.onTap(event.eventTime, event.x / view.width, canSeek)
-                    when (val action = result.action) {
-                        is TapSeekGestures.Action.Seek -> {
-                            p?.let {
-                                val duration = it.duration.takeIf { d -> d != C.TIME_UNSET && d > 0 }
-                                val target = (it.currentPosition + action.deltaMs).coerceAtLeast(0)
-                                it.seekTo(if (duration != null) target.coerceAtMost(duration) else target)
-                            }
-                            onSeek(action)
-                        }
-                        TapSeekGestures.Action.TogglePlayPause -> p?.let { if (it.isPlaying) it.pause() else it.play() }
-                        null -> Unit
-                    }
-                    if (result.scheduleSingleTap) view.postDelayed(singleTap, gestures.doubleTapWindowMs)
-                }
-            }
-            MotionEvent.ACTION_CANCEL -> {
-                swipe = null
-                multiTouch = false
-            }
-        }
-        true
-    }
-}
-
-/** Brightness / volume level while swiping. */
-@Composable
-private fun LevelIndicator(level: VideoGestures.Level, value: Float, modifier: Modifier) {
-    Row(
-        modifier.background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(24.dp)).padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Icon(
-            if (level == VideoGestures.Level.VOLUME) Icons.AutoMirrored.Filled.VolumeUp else Icons.Filled.BrightnessMedium,
-            contentDescription = if (level == VideoGestures.Level.VOLUME) "Volume" else "Brightness",
-            tint = Color.White,
-        )
-        LinearProgressIndicator(progress = { value }, modifier = Modifier.width(140.dp), color = Color.White, trackColor = Color.White.copy(alpha = 0.3f))
-        Text("${(value * 100).roundToInt()}%", color = Color.White, style = MaterialTheme.typography.labelLarge)
-    }
-}
-
-/** MX Player-style feedback on the side that was tapped: "10 seconds", "20 seconds", … */
-@Composable
-private fun SeekIndicator(feedback: TapSeekGestures.Action.Seek, modifier: Modifier) {
-    val left = feedback.zone == TapSeekGestures.Zone.LEFT
-    val shape = if (left) RoundedCornerShape(topEndPercent = 50, bottomEndPercent = 50) else RoundedCornerShape(topStartPercent = 50, bottomStartPercent = 50)
-    Box(
-        modifier.fillMaxHeight().fillMaxWidth(0.35f).background(Color.White.copy(alpha = 0.12f), shape),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(if (left) Icons.Filled.FastRewind else Icons.Filled.FastForward, contentDescription = null, tint = Color.White, modifier = Modifier.size(40.dp))
-            Text("${feedback.totalMs / 1000} seconds", color = Color.White, style = MaterialTheme.typography.titleMedium)
-        }
-    }
-}
-
-private sealed interface StreamInfoState {
-    data object Loading : StreamInfoState
-    data class Ready(val lines: List<String>) : StreamInfoState
-    data class Failed(val message: String) : StreamInfoState
-}
-
-/** Stream info with a Share button, for diagnosing streams that look wrong (e.g. stop early). */
-@Composable
-private fun StreamInfoDialog(state: StreamInfoState, onDismiss: () -> Unit) {
-    val context = LocalContext.current
-    val text = when (state) {
-        StreamInfoState.Loading -> null
-        is StreamInfoState.Ready -> state.lines.joinToString("\n")
-        is StreamInfoState.Failed -> "Could not read the stream: ${state.message}"
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Stream info") },
-        text = {
-            if (text == null) {
-                CircularProgressIndicator()
-            } else {
-                Text(text, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace), modifier = Modifier.verticalScroll(rememberScrollState()))
-            }
-        },
-        confirmButton = {
-            if (text != null) {
-                TextButton(onClick = {
-                    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-                    context.startActivity(Intent.createChooser(send, "Share stream info"))
-                }) { Text("Share") }
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-    )
 }

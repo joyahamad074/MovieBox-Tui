@@ -4,8 +4,10 @@ A native Android app (Kotlin, Jetpack Compose, Media3) built on the same Rust co
 terminal UI. It runs like any other Android app — no Termux, terminal, tmux or root.
 
 **Features:** home feed, search across providers and your own FTP servers, details with
-seasons and episodes, built-in player (HLS/DASH, subtitles, quality, speed, picture-in-picture,
-resume, double-tap seeking, swipe for volume and brightness, Fit / Stretch / Crop with pinch
+seasons and episodes, built-in player that opens upright with details, episodes and similar titles
+below the video and turns to full screen on demand (HLS/DASH, subtitles with size and timing,
+quality, speed, picture-in-picture, next-up countdown, sleep timer, resume, double-tap seeking,
+swipe to seek and for volume and brightness, hold for double speed, Fit / Stretch / Crop with pinch
 to zoom, Stream info for diagnosing a stream, previous/next episode across seasons, MX-style screen lock,
 automatic full-length quality when MovieBox serves HD only as a 15-minute sample), resumable downloads with
 notifications, multi-select and delete-all, Live TV from your M3U/XMLTV playlists,

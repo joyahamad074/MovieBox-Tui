@@ -114,6 +114,27 @@ brightness of the player window only, right half: media volume; swipes starting 
 bottom edge are left to the system) and pinch to switch Fit ↔ Crop; the size button cycles
 Fit / Stretch / Crop and the choice is remembered in settings.
 
+**The watch screen.** A video opens in portrait: `PlayerLayout` puts it on top and `WatchPage`
+(details, favorite, download, episodes, similar titles, or other channels for Live TV) below it.
+Full screen shows the video alone. The video stays the same view in both, so turning the phone
+never interrupts playback. `PlayerOrientation` decides which way up the screen is: the
+full-screen button always works, and once the phone is held the way the screen shows, turning it
+turns the video if auto-rotate is on. On tablets and in split screen, where Android ignores
+orientation requests, the page sits beside the video and the button only hides it.
+`PlayerPageViewModel` fills the page separately from `PlayerViewModel`, so nothing on it can hold
+up playback. "Open videos in portrait" can be turned off in Settings.
+
+**Similar titles.** No provider offers recommendations. `SimilarRepository` takes the home feed
+(cached, with genres and ratings) and a search for the rest of the same series of films, and
+`SimilarTitles` ranks them: same franchise first, then shared genres, kind, year and rating. With
+few matches the page also lists popular titles from the feed, under their own heading.
+
+**At the end of a video** an end card offers the next episode or the best similar title. Next
+episodes start after an 8-second countdown ("Play next episode automatically"); similar titles only do so
+if "Play a similar title after a movie" is on. The sleep timer pauses after a set time or at the
+end of the video. Subtitle timing is changed by rewriting the downloaded SRT/VTT file
+(`SubtitleShift`) and reloading at the same position.
+
 **Downloads.** `DownloadScheduler` stores the request in Room and enqueues a unique
 `DownloadWorker` (WorkManager, foreground `dataSync` service, optional Wi-Fi-only constraint).
 A `DownloadSlots` semaphore enforces the user's concurrency limit. Progress, pause, resume,

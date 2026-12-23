@@ -1,18 +1,20 @@
 package io.github.movieboxtui.android.player
 
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.movieboxtui.android.AppContainer
 import io.github.movieboxtui.core.ffi.CoreException
+import io.github.movieboxtui.core.ffi.MediaCard
 import io.github.movieboxtui.core.ffi.MediaKind
 import io.github.movieboxtui.core.ffi.PlaybackSession
-import io.github.movieboxtui.core.ffi.StreamFormat
 import io.github.movieboxtui.core.ffi.StreamOption
 import io.github.movieboxtui.core.ffi.StreamQuery
 import io.github.movieboxtui.core.ffi.SubtitleTrack
 import io.github.movieboxtui.core.ffi.WatchTarget
 import io.github.movieboxtui.core.ffi.providerFromKey
+import io.github.movieboxtui.core.ffi.providerKey
 import io.github.movieboxtui.data.repo.CatalogRepository
 import io.github.movieboxtui.data.repo.attempt
 import io.github.movieboxtui.data.repo.userMessage
@@ -21,13 +23,22 @@ import io.github.movieboxtui.player.ExternalPlayer
 import io.github.movieboxtui.player.LocalSubtitle
 import io.github.movieboxtui.player.PlaybackSpec
 import io.github.movieboxtui.player.PlayerPreferences
+import io.github.movieboxtui.player.SubtitleShift
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 data class PlayerUi(
@@ -50,17 +61,59 @@ data class PlayerUi(
     val videoFit: VideoFit = VideoFit.FIT,
     /** Streams known to be only 15-minute samples (see [StreamChoice]). */
     val samples: Set<String> = emptySet(),
-)
+    val autoPlaySimilar: Boolean = false,
+    val subtitleScale: Float = 1f,
+    /** How much later (positive) or earlier subtitles show than their file says. */
+    val subtitleOffsetMs: Long = 0,
+) {
+    val canShiftSubtitles: Boolean get() = spec?.subtitles?.firstOrNull()?.let { SubtitleShift.supports(it.path) } == true
+}
+
+/** What the player offers when a video ends. */
+sealed interface UpNext {
+    data class Episode(val ref: EpisodeRef) : UpNext
+    data class Title(val card: MediaCard) : UpNext
+}
+
+/** Shown over a finished video; [secondsLeft] counts down to [next], null = waits for a choice. */
+data class EndCard(val next: UpNext?, val secondsLeft: Int?)
 
 class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequest) : ViewModel() {
-    var request: PlaybackRequest = initial
-        private set
+    private val _request = MutableStateFlow(initial)
+
+    /** What is open now; the page below the video follows it. */
+    val requests: StateFlow<PlaybackRequest> = _request.asStateFlow()
+    var request: PlaybackRequest
+        get() = _request.value
+        private set(value) {
+            _request.value = value
+        }
     private val _ui = MutableStateFlow(PlayerUi())
     val ui: StateFlow<PlayerUi> = _ui.asStateFlow()
     private var session: PlaybackSession? = null
     private var subtitlePaths = mutableMapOf<String, String>()
     private val checkedStreams = mutableSetOf<String>()
     private val knownSamples = mutableSetOf<String>()
+
+    /** Opening a video or switching its quality; a newer choice replaces it. */
+    private var loadJob: Job? = null
+    private var subtitleJob: Job? = null
+
+    /** Speed picked in the player; kept for the following videos until the player closes. */
+    private var chosenSpeed: Float? = null
+
+    private val _endCard = MutableStateFlow<EndCard?>(null)
+    val endCard: StateFlow<EndCard?> = _endCard.asStateFlow()
+    private var countdownJob: Job? = null
+    private var similarNext: MediaCard? = null
+
+    private val _sleep = MutableStateFlow<SleepTimer>(SleepTimer.Off)
+    val sleepTimer: StateFlow<SleepTimer> = _sleep.asStateFlow()
+    private var sleepJob: Job? = null
+    private val _pauseRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    /** The player should pause: the sleep timer ran out. */
+    val pauseRequests: SharedFlow<Unit> = _pauseRequests.asSharedFlow()
 
     init {
         load(request)
@@ -84,18 +137,22 @@ class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequ
         }
 
     fun load(next: PlaybackRequest) {
+        loadJob?.cancel()
+        subtitleJob?.cancel()
+        dismissEndCard()
+        if (next.id != request.id) similarNext = null
         request = next
         replaceSession(null)
         subtitlePaths.clear()
         checkedStreams.clear()
         knownSamples.clear()
         _ui.update { PlayerUi(version = it.version) }
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             val settings = container.settings.current()
             val prefs = PlayerPreferences(
                 preferredSubtitleLanguage = settings.subtitleLanguage.takeIf { settings.subtitlesByDefault },
                 maxVideoHeight = null,
-                playbackSpeed = settings.defaultPlaybackSpeed,
+                playbackSpeed = chosenSpeed ?: settings.defaultPlaybackSpeed,
             )
             ensureEpisodeList()
             attempt { prepare(settings.defaultQuality.maxHeight, settings.resumePlayback, settings.subtitlesByDefault, settings.subtitleLanguage) }
@@ -109,6 +166,8 @@ class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequ
                             nextEpisode = request.nextEpisode(),
                             autoPlayNext = settings.autoPlayNextEpisode,
                             videoFit = settings.videoFit,
+                            autoPlaySimilar = settings.autoPlaySimilar,
+                            subtitleScale = settings.subtitleScale,
                         )
                     }
                 }
@@ -119,7 +178,8 @@ class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequ
     /**
      * Episodes opened from "Continue watching" carry no episode list; fetch the (cached) series
      * details so previous/next and auto-play work there too. Best effort: playback does not
-     * depend on it.
+     * depend on it. A series picked from the similar titles has no episode yet either; it starts
+     * where it was last left.
      */
     private suspend fun ensureEpisodeList() {
         if (request.kind != PlaybackRequest.Kind.TITLE || !request.series || request.episodes.isNotEmpty()) return
@@ -129,6 +189,13 @@ class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequ
             request = request.copy(
                 episodes = details.seasons.flatMap { s -> s.episodes.map { EpisodeRef(it.season.toInt(), it.number.toInt(), it.title) } },
                 siblingIds = request.siblingIds.ifEmpty { details.siblingIds },
+            )
+        }
+        if (request.episode == 0) {
+            val last = attempt { container.library.history.first() }.getOrNull()
+                ?.firstOrNull { it.id == request.id && it.providerKey == request.provider }
+            request = request.atEpisode(
+                request.startingEpisode(last?.let { EpisodeRef(it.season.toInt(), it.episode.toInt()) }, finished = last?.completed == true),
             )
         }
     }
@@ -282,8 +349,10 @@ class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequ
 
     /** Switches to another quality, continuing from [positionMs]. */
     fun selectStream(option: StreamOption, positionMs: Long, note: String? = null) {
+        dismissEndCard()
         _ui.update { it.copy(loading = true) }
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             val samples = samplesFor(listOf(option))
             val message = note ?: if (option.handle in samples) {
                 StreamChoice.pickedSample(option, StreamChoice.continuations(_ui.value.streams, option, samples).firstOrNull())
@@ -314,17 +383,75 @@ class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequ
         val current = _ui.value
         val stream = current.currentStream ?: return
         val spec = current.spec ?: return
-        viewModelScope.launch {
+        subtitleJob?.cancel()
+        subtitleJob = viewModelScope.launch {
             if (track == null) {
-                _ui.update { it.copy(activeSubtitle = null, spec = spec.copy(subtitles = emptyList(), startPositionMs = positionMs), version = it.version + 1) }
+                _ui.update { it.copy(activeSubtitle = null, subtitleOffsetMs = 0, spec = spec.copy(subtitles = emptyList(), startPositionMs = positionMs), version = it.version + 1) }
                 return@launch
             }
             attempt { fetchSubtitle(stream, track) }
                 .onSuccess { path ->
                     val subs = listOf(LocalSubtitle(path, track.label, track.languageCode, isDefault = true))
-                    _ui.update { it.copy(activeSubtitle = track, spec = spec.copy(subtitles = subs, startPositionMs = positionMs), version = it.version + 1) }
+                    _ui.update { it.copy(activeSubtitle = track, subtitleOffsetMs = 0, spec = spec.copy(subtitles = subs, startPositionMs = positionMs), version = it.version + 1) }
                 }
                 .onFailure { e -> _ui.update { it.copy(message = e.userMessage()) } }
+        }
+    }
+
+    /**
+     * Shows subtitles earlier or later. Several quick taps count as one change: the video is
+     * reloaded once, from [position], when they stop.
+     */
+    fun setSubtitleOffset(offsetMs: Long, position: () -> Long) {
+        val current = _ui.value
+        if (!current.canShiftSubtitles) return
+        val source = current.activeSubtitle?.let { subtitlePaths[it.url] } ?: request.localSubtitle ?: return
+        _ui.update { it.copy(subtitleOffsetMs = offsetMs) }
+        subtitleJob?.cancel()
+        subtitleJob = viewModelScope.launch {
+            delay(SUBTITLE_OFFSET_DELAY_MS)
+            attempt {
+                withContext(Dispatchers.IO) {
+                    if (offsetMs == 0L) return@withContext source
+                    val original = File(source)
+                    val folder = File(container.cacheDir, "shifted-subtitles").apply { mkdirs() }
+                    val target = File(folder, "current.${original.extension}")
+                    target.writeText(SubtitleShift.shift(original.readText(), offsetMs))
+                    target.path
+                }
+            }.onSuccess { path ->
+                _ui.update { ui ->
+                    val spec = ui.spec ?: return@update ui
+                    ui.copy(spec = spec.copy(subtitles = spec.subtitles.map { it.copy(path = path) }, startPositionMs = position()), version = ui.version + 1)
+                }
+            }.onFailure { e -> _ui.update { it.copy(message = e.userMessage()) } }
+        }
+    }
+
+    /** Subtitle text size; remembered for the next videos too. */
+    fun setSubtitleScale(scale: Float) {
+        _ui.update { it.copy(subtitleScale = scale) }
+        container.appScope.launch { attempt { container.settings.update { it.copy(subtitleScale = scale) } } }
+    }
+
+    /** The user picked another speed in the player. */
+    fun onSpeedChanged(speed: Float) {
+        if (speed == _ui.value.preferences.playbackSpeed) return
+        chosenSpeed = speed
+        _ui.update { it.copy(preferences = it.preferences.copy(playbackSpeed = speed)) }
+    }
+
+    fun setSleepTimer(timer: SleepTimer) {
+        sleepJob?.cancel()
+        _sleep.value = timer
+        if (timer is SleepTimer.At) {
+            sleepJob = viewModelScope.launch {
+                delay(timer.leftMs(SystemClock.elapsedRealtime()))
+                _sleep.value = SleepTimer.Off
+                cancelCountdown()
+                _pauseRequests.tryEmit(Unit)
+                _ui.update { it.copy(message = "Paused by the sleep timer") }
+            }
         }
     }
 
@@ -339,8 +466,9 @@ class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequ
     }
 
     /**
-     * Called at the end of a stream; returns true when playback goes on: a 15-minute sample
-     * continues in a full-length quality, a finished episode moves to the next one.
+     * Called at the end of a stream; returns true when playback goes on by itself: a 15-minute
+     * sample continues in a full-length quality, a finished episode moves to the next one after a
+     * short countdown. Otherwise the end card waits for a choice.
      */
     fun onEnded(durationMs: Long): Boolean {
         val ui = _ui.value
@@ -352,20 +480,79 @@ class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequ
             return true
         }
         onProgress(durationMs, durationMs, finished = true)
-        val next = request.nextEpisode()?.takeIf { _ui.value.autoPlayNext } ?: return false
-        load(request.atEpisode(next))
-        return true
+        val sleeping = _sleep.value == SleepTimer.EndOfVideo
+        if (sleeping) _sleep.value = SleepTimer.Off
+        val next = request.nextEpisode()?.let(UpNext::Episode) ?: similarNext?.let(UpNext::Title)
+        val goesOn = !sleeping && when (next) {
+            is UpNext.Episode -> ui.autoPlayNext
+            is UpNext.Title -> ui.autoPlaySimilar
+            null -> false
+        }
+        countdownJob?.cancel()
+        _endCard.value = EndCard(next, COUNTDOWN_SECONDS.takeIf { goesOn })
+        if (goesOn) {
+            countdownJob = viewModelScope.launch {
+                for (left in COUNTDOWN_SECONDS downTo 1) {
+                    _endCard.value = EndCard(next, left)
+                    delay(1_000)
+                }
+                countdownJob = null // playNext() must not cancel the coroutine it runs in
+                playNext()
+            }
+        }
+        return goesOn
     }
+
+    /** The best similar title, offered when nothing else follows. */
+    fun offerNext(card: MediaCard?) {
+        similarNext = card
+    }
+
+    fun playNext() {
+        when (val next = _endCard.value?.next) {
+            is UpNext.Episode -> load(request.atEpisode(next.ref))
+            is UpNext.Title -> openTitle(next.card)
+            null -> Unit
+        }
+    }
+
+    /** Stops the countdown but keeps the end card. */
+    fun cancelCountdown() {
+        countdownJob?.cancel()
+        countdownJob = null
+        _endCard.update { it?.copy(secondsLeft = null) }
+    }
+
+    fun dismissEndCard() {
+        countdownJob?.cancel()
+        countdownJob = null
+        _endCard.value = null
+    }
+
+    /** Opens another title in this player; a series starts where it was last left. */
+    fun openTitle(card: MediaCard) = load(
+        PlaybackRequest(
+            kind = PlaybackRequest.Kind.TITLE,
+            title = card.title,
+            provider = providerKey(card.provider),
+            id = card.id,
+            series = card.kind == MediaKind.SERIES,
+            year = card.year,
+            posterUrl = card.posterUrl,
+        ),
+    )
 
     private fun continueAfterSample(sample: StreamOption, positionMs: Long) {
         _ui.update { it.copy(loading = true) }
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             val candidates = StreamChoice.continuations(_ui.value.streams, sample, knownSamples)
             val samples = samplesFor(candidates)
             val next = candidates.firstOrNull { it.handle !in samples }
             if (next == null) {
                 _ui.update { it.copy(loading = false, samples = samples, message = StreamChoice.ONLY_SAMPLES) }
             } else {
+                loadJob = null // selectStream() must not cancel the coroutine it runs in
                 selectStream(next, positionMs, StreamChoice.continued(sample, next))
             }
         }
@@ -375,6 +562,12 @@ class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequ
     fun playEpisode(ref: EpisodeRef, positionMs: Long, durationMs: Long) {
         onProgress(positionMs, durationMs)
         load(request.atEpisode(ref))
+    }
+
+    /** An episode tapped below the video; a downloaded file continues with the online episodes. */
+    fun playListedEpisode(ref: EpisodeRef, all: List<EpisodeRef>, positionMs: Long, durationMs: Long) {
+        onProgress(positionMs, durationMs)
+        load(request.streaming().copy(series = true, episodes = all).atEpisode(ref))
     }
 
     fun externalIntent() = _ui.value.spec?.let { ExternalPlayer.intent(it.url, it.mimeType, request.title, it.headers) }
@@ -410,6 +603,9 @@ class PlayerViewModel(private val container: AppContainer, initial: PlaybackRequ
     }
 
     companion object {
+        const val COUNTDOWN_SECONDS = 8
+        private const val SUBTITLE_OFFSET_DELAY_MS = 900L
+
         /**
          * The line under the title: the episode for series, else the quality being played. Takes
          * the new stream explicitly, so switching quality shows the new one at once.

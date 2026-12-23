@@ -65,6 +65,12 @@ data class AppSettings(
     val skippedUpdateVersion: String? = null,
     val autoProbeBdix: Boolean = true,
     val videoFit: VideoFit = VideoFit.FIT,
+    /** Videos open upright with details and similar titles below; off opens them full screen. */
+    val openVideosInPortrait: Boolean = true,
+    /** After a movie (or a show's last episode), go on to a similar title after a countdown. */
+    val autoPlaySimilar: Boolean = false,
+    /** Subtitle text size relative to the player's normal size. */
+    val subtitleScale: Float = 1.0f,
 )
 
 private val Context.settingsStore: DataStore<Preferences> by preferencesDataStore(name = "app_settings")
@@ -105,6 +111,9 @@ class SettingsRepository(private val store: DataStore<Preferences>) {
             }
             prefs[Keys.autoProbeBdix] = updated.autoProbeBdix
             prefs[Keys.videoFit] = updated.videoFit.name
+            prefs[Keys.portraitFirst] = updated.openVideosInPortrait
+            prefs[Keys.autoSimilar] = updated.autoPlaySimilar
+            prefs[Keys.subtitleScale] = updated.subtitleScale
         }
     }
 
@@ -129,6 +138,9 @@ class SettingsRepository(private val store: DataStore<Preferences>) {
             skippedUpdateVersion = prefs[Keys.skippedVersion],
             autoProbeBdix = prefs[Keys.autoProbeBdix] ?: defaults.autoProbeBdix,
             videoFit = enumOr(prefs[Keys.videoFit], defaults.videoFit),
+            openVideosInPortrait = prefs[Keys.portraitFirst] ?: defaults.openVideosInPortrait,
+            autoPlaySimilar = prefs[Keys.autoSimilar] ?: defaults.autoPlaySimilar,
+            subtitleScale = prefs[Keys.subtitleScale] ?: defaults.subtitleScale,
         )
     }
 
@@ -154,5 +166,8 @@ class SettingsRepository(private val store: DataStore<Preferences>) {
         val skippedVersion = stringPreferencesKey("skipped_update_version")
         val autoProbeBdix = booleanPreferencesKey("auto_probe_bdix")
         val videoFit = stringPreferencesKey("video_fit")
+        val portraitFirst = booleanPreferencesKey("open_videos_in_portrait")
+        val autoSimilar = booleanPreferencesKey("auto_play_similar")
+        val subtitleScale = floatPreferencesKey("subtitle_scale")
     }
 }

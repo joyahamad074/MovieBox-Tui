@@ -13,6 +13,7 @@ import io.github.movieboxtui.data.repo.DownloadRepository
 import io.github.movieboxtui.data.repo.FtpServerRepository
 import io.github.movieboxtui.data.repo.LibraryRepository
 import io.github.movieboxtui.data.repo.SearchHistoryRepository
+import io.github.movieboxtui.data.repo.SimilarRepository
 import io.github.movieboxtui.data.repo.TvRepository
 import io.github.movieboxtui.data.security.AndroidKeystoreKeyProvider
 import io.github.movieboxtui.data.security.SecretCipher
@@ -43,7 +44,10 @@ class AppContainer(private val context: Context) : DownloadEnvironment {
             .build()
     }
 
+    val cacheDir: File get() = context.cacheDir
+
     val catalog by lazy { CatalogRepository(core) }
+    val similar by lazy { SimilarRepository(catalog) }
     val library by lazy { LibraryRepository(core) }
     val searchHistory by lazy { SearchHistoryRepository(database.searchHistory()) }
     val tv by lazy { TvRepository(core, database.tv(), File(context.filesDir, "playlists")) }

@@ -7,7 +7,6 @@
     </style>
     <style name="Theme.MovieBox.Player">
         <item name="android:windowBackground">@android:color/black</item>
-        <item name="android:windowFullscreen">true</item>
     </style>
     <color name="background">#0B0D12</color>
     <color name="ic_launcher_background">#0B0D12</color>
