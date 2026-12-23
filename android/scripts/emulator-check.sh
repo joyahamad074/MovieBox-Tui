@@ -3,11 +3,12 @@ set -uo pipefail
 mkdir -p shots
 export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH
 avd=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/avdmanager | tail -1)
+export ANDROID_AVD_HOME=$HOME/.android/avd; mkdir -p "$ANDROID_AVD_HOME"
 echo no | "$avd" create avd -n t -k "system-images;android-34;google_apis;x86_64" -d pixel_6 --force
 emulator -avd t -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -memory 4096 > shots/emulator.log 2>&1 &
-adb wait-for-device
+timeout 90 adb wait-for-device || { cat shots/emulator.log; ls -la "$ANDROID_AVD_HOME"; exit 1; }
 for _ in $(seq 60); do [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break; sleep 4; done
-adb root; sleep 4; adb wait-for-device
+adb root; sleep 4; timeout 60 adb wait-for-device; date
 apk=$(find android/app/build/outputs/apk/debug -name '*.apk' | head -1)
 adb install -r -g "$apk"
 pkg=io.github.movieboxtui.android.debug
@@ -16,10 +17,10 @@ adb push clip.mp4 /data/local/tmp/clip.mp4; adb shell chmod 644 /data/local/tmp/
 adb shell "mkdir -p /data/data/$pkg/files && cp /data/local/tmp/clip.mp4 /data/data/$pkg/files/ && chmod 666 /data/data/$pkg/files/clip.mp4 && chown -R \$(stat -c %u:%g /data/data/$pkg) /data/data/$pkg/files && restorecon -R /data/data/$pkg/files"
 n=0
 shot() { n=$((n+1)); local f; f=$(printf 'shots/%02d-%s' $n "$1"); adb exec-out screencap -p > "$f.png"
-  adb shell uiautomator dump /sdcard/u.xml > /dev/null 2>&1; adb pull /sdcard/u.xml "$f.xml" > /dev/null 2>&1
+  timeout 12 adb shell uiautomator dump /sdcard/u.xml > /dev/null 2>&1; adb pull /sdcard/u.xml "$f.xml" > /dev/null 2>&1
   echo "$1: $(adb shell dumpsys window displays | grep -o 'cur=[0-9x]*' | head -1) $(adb shell dumpsys activity activities | grep -m1 -o 'ResumedActivity.*')"; }
 tap() { # by content-desc or text
-  adb shell uiautomator dump /sdcard/u.xml > /dev/null 2>&1; adb pull /sdcard/u.xml u.xml > /dev/null 2>&1
+  timeout 12 adb shell uiautomator dump /sdcard/u.xml > /dev/null 2>&1; adb pull /sdcard/u.xml u.xml > /dev/null 2>&1
   xy=$(python3 - "$1" <<'P'
 import re,sys
 s=open('u.xml').read()
@@ -53,3 +54,8 @@ open_player "{\"kind\":\"LOCAL\",\"title\":\"Breaking Bad\",\"localUri\":\"/data
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13; do adb shell input tap 950 420; adb shell input tap 950 420; sleep 0.2; done; sleep 12; shot end-card
 adb logcat -d > shots/logcat.txt
 grep -n "FATAL EXCEPTION" -A25 shots/logcat.txt | head -60
+
+for x in shots/*.xml; do echo "== $x"; grep -o '\(text\|content-desc\)="[^"]\+"' "$x" | cut -d'"' -f2 | paste -sd'|' | cut -c1-900; done
+rm -f clip.mp4
+ffmpeg -loglevel error -y -pattern_type glob -i 'shots/*.png' -vf "scale='if(gt(a,1),640,300)':-2" -q:v 6 shots/s%02d.jpg
+for j in shots/s*.jpg; do echo "@@$(basename $j) $(base64 -w0 $j)"; done
