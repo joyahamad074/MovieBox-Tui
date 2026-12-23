@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 from pyftpdlib.authorizers import DummyAuthorizer
-from pyftpdlib.handlers import FTPHandler, TLS_FTPHandler
+from pyftpdlib.handlers import FTPHandler, ThrottledDTPHandler, TLS_FTPHandler
 from pyftpdlib.servers import FTPServer
 
 
@@ -78,7 +78,12 @@ def main() -> None:
     auth.add_anonymous(root, perm="elr")
     auth.add_user("tester", "s3cret", root, perm="elr")
 
-    plain = type("Plain", (FTPHandler,), {"authorizer": auth, "passive_ports": range(30000, 30051), "banner": "MovieBox test FTP"})
+    # A fast machine moves the big file over loopback before the probe can pause it, so plain
+    # downloads are capped (bytes per second, applied in bursts).
+    throttled = type("Throttled", (ThrottledDTPHandler,), {"write_limit": 32 * 1024 * 1024})
+    plain = type("Plain", (FTPHandler,), {
+        "authorizer": auth, "passive_ports": range(30000, 30051), "banner": "MovieBox test FTP", "dtp_handler": throttled,
+    })
     tls = type("Tls", (TLS_FTPHandler,), {
         "authorizer": auth, "passive_ports": range(30051, 30101), "certfile": cert,
         "tls_control_required": True, "tls_data_required": True, "banner": "MovieBox test FTPS",
