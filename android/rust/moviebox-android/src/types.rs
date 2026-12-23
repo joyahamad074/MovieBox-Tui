@@ -251,7 +251,7 @@ impl MediaDetailsInfo {
             title: details.title,
             kind,
             year: non_empty(details.year),
-            description: non_empty(details.description),
+            description: non_empty(details.description).map(plain_text),
             tagline: non_empty(details.tagline),
             imdb_rating: non_empty(details.imdb_rating),
             director: non_empty(details.director),
@@ -454,10 +454,29 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.trim().is_empty())
 }
 
+/// Some sources send descriptions as HTML text: "children&#39;s" → "children's". Text with
+/// anything that isn't a known entity (a lone "&") is left as it is.
+fn plain_text(text: String) -> String {
+    match quick_xml::escape::unescape(&text) {
+        Ok(plain) => plain.into_owned(),
+        Err(_) => text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use moviebox_tui::providers::SourceMirror;
+
+    #[test]
+    fn descriptions_show_characters_instead_of_html_codes() {
+        let plain = |text: &str| plain_text(text.into());
+        assert_eq!(
+            plain("children&#39;s &quot;games&quot;"),
+            "children's \"games\""
+        );
+        assert_eq!(plain("Lilo & Stitch"), "Lilo & Stitch");
+    }
 
     fn release(provider: ProviderKind, quality: Option<&str>, url: &str) -> Release {
         Release {
