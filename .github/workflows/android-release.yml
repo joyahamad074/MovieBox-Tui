@@ -9,7 +9,14 @@ name: Android Release
 #       ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
 #   - Repository variable ANDROID_SIGNING_CERT_SHA256: SHA-256 of the release certificate.
 #     Every release must be signed with it, or installed apps could not update.
+#   android/scripts/create-release-key.sh does this with repository-level secrets, which the
+#   job below reads too.
+#
+# "Run workflow" needs this file on the default branch; pushing a tag android-v<versionName>
+# starts it from any branch.
 on:
+  push:
+    tags: ["android-v*"]
   workflow_dispatch:
     inputs:
       prerelease:
@@ -50,6 +57,9 @@ jobs:
             echo "::error::android/version.properties has an invalid versionName: '$version'"; exit 1
           fi
           tag="android-v$version"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match versionName $version."; exit 1
+          fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "::error::Release $tag already exists. Bump versionName in android/version.properties."; exit 1
           fi

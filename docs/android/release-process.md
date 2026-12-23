@@ -6,6 +6,10 @@ Nothing is ever published automatically.
 
 ## One-time setup (repository owner)
 
+`android/scripts/create-release-key.sh` does all of the following in one go (it needs `keytool`
+and `gh`, both present in a GitHub Codespace), using repository-level secrets instead of an
+environment. Keep the folder it creates. By hand:
+
 1. **Create the release key once** and keep it forever — every future update must be signed with
    it, or installed apps cannot update:
 
@@ -36,7 +40,9 @@ Nothing is ever published automatically.
 
 1. Bump `versionName` in `android/version.properties` (see [Versioning](versioning.md)) and
    describe user-visible changes in the PR. Merge to the branch you release from.
-2. **Actions → Android Release → Run workflow** (tick *Pre-release* for beta-channel builds).
+2. **Actions → Android Release → Run workflow** (tick *Pre-release* for beta-channel builds), or
+   push the tag `android-v<version>`, which also works while the workflow is not on the default
+   branch.
 3. The workflow:
    1. checks the version and that `android-v<version>` does not exist yet;
    2. re-runs the complete **Android Build** workflow on the same commit (adapter tests, FTP
