@@ -45,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -103,51 +104,54 @@ fun WatchPage(
             actions.onConsumeMessage()
         }
     }
-    Box(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(104.dp),
-            state = grid,
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 12.dp,
-                bottom = 24.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
-            ),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier.fillMaxSize().testTag("watch-page"),
-        ) {
-            wide("about") { About(request, subtitle, state.details) }
-            wide("actions") { Actions(request, state, sleepTimer, actions) }
-            if (request.series && state.details != null && state.details.seasons.isNotEmpty()) {
-                wide("episodes") { Episodes(request, state, actions) }
-            }
-            if (state.channels.isNotEmpty()) {
-                wide("channels-title") { Heading("More channels") }
-                itemsIndexed(state.channels, key = { index, channel -> "c$index-${channel.id}" }, span = { _, _ -> GridItemSpan(maxLineSpan) }) { _, channel ->
-                    ChannelRow(channel) { actions.onChannel(channel) }
+    // A Surface, so text without a color of its own is readable on the dark page.
+    Surface(modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Box {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(104.dp),
+                state = grid,
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 12.dp,
+                    bottom = 24.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+                ),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.fillMaxSize().testTag("watch-page"),
+            ) {
+                wide("about") { About(request, subtitle, state.details) }
+                wide("actions") { Actions(request, state, sleepTimer, actions) }
+                if (request.series && state.details != null && state.details.seasons.isNotEmpty()) {
+                    wide("episodes") { Episodes(request, state, actions) }
                 }
-            }
-            if (state.similarLoading) {
-                wide("loading") {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Text("Finding similar titles…", style = MaterialTheme.typography.bodyMedium)
+                if (state.channels.isNotEmpty()) {
+                    wide("channels-title") { Heading("More channels") }
+                    itemsIndexed(state.channels, key = { index, channel -> "c$index-${channel.id}" }, span = { _, _ -> GridItemSpan(maxLineSpan) }) { _, channel ->
+                        ChannelRow(channel) { actions.onChannel(channel) }
                     }
                 }
-            }
-            state.similarError?.let { error ->
-                wide("error") {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Similar titles couldn't be loaded. $error", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                        TextButton(onClick = actions.onRetry) { Text("Retry") }
+                if (state.similarLoading) {
+                    wide("loading") {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Finding similar titles…", style = MaterialTheme.typography.bodyMedium)
+                        }
                     }
                 }
+                state.similarError?.let { error ->
+                    wide("error") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Similar titles couldn't be loaded. $error", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            TextButton(onClick = actions.onRetry) { Text("Retry") }
+                        }
+                    }
+                }
+                titles("Similar to this", "related", state.similar.related, actions.onTitle)
+                titles("Popular now", "popular", state.similar.popular, actions.onTitle)
             }
-            titles("Similar to this", "related", state.similar.related, actions.onTitle)
-            titles("Popular now", "popular", state.similar.popular, actions.onTitle)
+            SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()))
         }
-        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()))
     }
 }
 
