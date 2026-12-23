@@ -17,7 +17,7 @@ const HOST_POOL: &[&str] = &[
     "https://api.inmoviebox.com",
 ];
 
-const RETRY_STATUS_CODES: &[u16] = &[403, 406, 407, 429, 500, 502, 503, 504];
+const RETRY_STATUS_CODES: &[u16] = &[406, 407, 429, 500, 502, 503, 504];
 
 #[derive(thiserror::Error, Debug)]
 pub enum ScraperError {
@@ -52,14 +52,15 @@ impl Default for MovieBoxClient {
 
 impl MovieBoxClient {
     pub fn new() -> Self {
-        let client = crate::net::http_client_builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .connect_timeout(std::time::Duration::from_secs(3))
-            .tcp_keepalive(std::time::Duration::from_secs(30))
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            .pool_max_idle_per_host(4)
-            .build()
-            .unwrap_or_default();
+        let client = crate::net::build_http_client(|| {
+            crate::net::http_client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(12))
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .tcp_keepalive(std::time::Duration::from_secs(30))
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .pool_max_idle_per_host(4)
+        });
 
         let (user_agent, client_info) =
             crate::providers::moviebox::crypto::generate_client_info_and_ua();
@@ -159,7 +160,20 @@ impl MovieBoxClient {
     pub fn invalidate_session(&self) {
         let mut write_guard = self.session.write().unwrap_or_else(|e| e.into_inner());
         *write_guard = None;
+        drop(write_guard);
         clear_persisted_session();
+    }
+
+    fn invalidate_if_matches(&self, sent_token: &str) {
+        let mut write_guard = self.session.write().unwrap_or_else(|e| e.into_inner());
+        let still_current = write_guard.as_ref().is_some_and(|s| s.token == sent_token);
+        if still_current {
+            *write_guard = None;
+        }
+        drop(write_guard);
+        if still_current {
+            clear_persisted_session();
+        }
     }
 
     async fn absorb_x_user(&self, headers: &reqwest::header::HeaderMap) {
@@ -176,6 +190,12 @@ impl MovieBoxClient {
             return;
         };
         if !token.is_empty() {
+            {
+                let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|s| s.token == token) {
+                    return;
+                }
+            }
             let uid = json
                 .get("uid")
                 .or_else(|| json.get("userId"))
@@ -186,7 +206,17 @@ impl MovieBoxClient {
                 });
             let session = MovieBoxSession::from_token_and_payload(token.to_string(), uid);
             let mut write_guard = self.session.write().unwrap_or_else(|e| e.into_inner());
+            let stale = match (&*write_guard, session.expires_at) {
+                (Some(current), Some(new_exp)) => {
+                    current.expires_at.is_some_and(|cur| new_exp < cur)
+                }
+                _ => false,
+            };
+            if stale {
+                return;
+            }
             *write_guard = Some(session.clone());
+            drop(write_guard);
             save_session(&session);
         }
     }
@@ -213,13 +243,7 @@ impl MovieBoxClient {
             .await
         {
             Err(ScraperError::ApiStatus(401 | 403)) => {
-                self.invalidate_session();
-                let fresh_token = self.ensure_session().await?;
-                self.request_hosts(method, path_and_query, body, Some(&fresh_token))
-                    .await
-            }
-            Err(ScraperError::HostsExhausted) => {
-                self.invalidate_session();
+                self.invalidate_if_matches(&token);
                 let fresh_token = self.ensure_session().await?;
                 self.request_hosts(method, path_and_query, body, Some(&fresh_token))
                     .await
@@ -272,6 +296,16 @@ impl MovieBoxClient {
                     self.absorb_x_user(resp.headers()).await;
                     let status = resp.status().as_u16();
 
+                    if resp.status().is_redirection() {
+                        log::warn!(
+                            "moviebox host {idx} returned redirect {status}: {}",
+                            crate::logging::sanitize_url(&url)
+                        );
+                        self.active_base_idx
+                            .store((idx + 1) % HOST_POOL.len(), Ordering::Relaxed);
+                        continue;
+                    }
+
                     if RETRY_STATUS_CODES.contains(&status) {
                         log::warn!(
                             "moviebox host {idx} returned retryable status {status}: {}",
@@ -295,6 +329,13 @@ impl MovieBoxClient {
 
                     match self.parse_response(resp).await {
                         Ok(val) => return Ok(val),
+                        Err(e @ ScraperError::ApiStatus(code)) => {
+                            log::warn!(
+                                "moviebox host {idx} returned terminal status {code}: {}",
+                                crate::logging::sanitize_url(&url)
+                            );
+                            return Err(e);
+                        }
                         Err(error) => {
                             log::warn!(
                                 "moviebox host {idx} parse failed: {error} [{}]",
@@ -326,9 +367,12 @@ impl MovieBoxClient {
             return Err(ScraperError::ApiStatus(status.as_u16()));
         }
 
-        let raw_text = match resp.text().await {
+        let raw_text = match crate::net::read_capped_text(resp, 16 * 1024 * 1024).await {
             Ok(t) => t,
-            Err(e) => return Err(ScraperError::Reqwest(e)),
+            Err(e) => {
+                log::warn!("moviebox response read failed: {e}");
+                return Err(ScraperError::HostsExhausted);
+            }
         };
 
         let body_val: Value =

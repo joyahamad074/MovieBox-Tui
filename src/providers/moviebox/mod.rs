@@ -7,8 +7,8 @@ pub mod title;
 pub use title::clean_moviebox_title;
 
 pub const STREAM_REFERER: &str = "https://sportslive.wine";
+use crate::providers::Provider;
 use crate::providers::models::{CatalogItem, MediaDetails, ProviderError, ProviderKind};
-use crate::providers::{Provider, ProviderCapabilities};
 
 impl From<ScraperError> for ProviderError {
     fn from(err: ScraperError) -> Self {
@@ -31,16 +31,6 @@ impl Provider for client::MovieBoxClient {
         ProviderKind::MovieBox
     }
 
-    fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities {
-            supports_search: true,
-            supports_pagination: true,
-            supports_series: true,
-            supports_subtitles: true,
-            supports_homepage: true,
-        }
-    }
-
     async fn search(&self, query: &str, page: usize) -> Result<Vec<CatalogItem>, ProviderError> {
         let json = self
             .search(query, page)
@@ -53,9 +43,7 @@ impl Provider for client::MovieBoxClient {
         let json = self.get_details(id).await.map_err(ProviderError::from)?;
         adapt::moviebox_details_json_to_media_details(&json)
     }
-}
 
-impl crate::providers::ReleaseProvider for client::MovieBoxClient {
     async fn episode_streams(
         &self,
         id: &str,
@@ -63,7 +51,10 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         episode: usize,
     ) -> Result<Vec<crate::providers::models::Release>, ProviderError> {
         let resource_path = episode_resource_path(id, season, episode);
-        let details_path = format!("/wefeed-mobile-bff/subject-api/get?subjectId={id}");
+        let details_path = format!(
+            "/wefeed-mobile-bff/subject-api/get?subjectId={}",
+            enc_id(id)
+        );
         let (details_res, play_info_res, resources_res) = tokio::join!(
             self.get(&details_path),
             self.get_play_info(id, season, episode),
@@ -75,26 +66,6 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         let mut placeholders = 0;
         let mut play_info_error = None;
 
-        match details_res {
-            Ok(json) => {
-                for rel in adapt::moviebox_detector_json_to_releases(
-                    &json,
-                    season,
-                    episode,
-                    self.user_agent(),
-                ) {
-                    if let Some(url) = rel.direct_url() {
-                        let base = url.split('?').next().unwrap_or(url).to_string();
-                        if !base.is_empty() && !seen_urls.insert(base) {
-                            continue;
-                        }
-                    }
-                    releases.push(rel);
-                }
-            }
-            Err(error) => log::warn!("moviebox subject details failed: {error}"),
-        }
-
         match play_info_res {
             Ok(json) => {
                 placeholders += placeholder_stream_count(&json);
@@ -104,19 +75,27 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                     episode,
                     self.user_agent(),
                 ) {
-                    if let Some(url) = rel.direct_url() {
-                        let base = url.split('?').next().unwrap_or(url).to_string();
-                        if !base.is_empty() && !seen_urls.insert(base) {
-                            continue;
-                        }
-                    }
-                    releases.push(rel);
+                    push_unique_release(&mut releases, &mut seen_urls, rel);
                 }
             }
             Err(error) => {
                 log::warn!("moviebox play-info failed: {error}");
                 play_info_error = Some(error);
             }
+        }
+
+        match details_res {
+            Ok(json) => {
+                for rel in adapt::moviebox_detector_json_to_releases(
+                    &json,
+                    season,
+                    episode,
+                    self.user_agent(),
+                ) {
+                    push_unique_release(&mut releases, &mut seen_urls, rel);
+                }
+            }
+            Err(error) => log::warn!("moviebox subject details failed: {error}"),
         }
 
         let items = match resources_res {
@@ -140,10 +119,18 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         };
         for item in items {
             let mut rel = adapt::moviebox_resource_item_to_release(&item);
-            if (season != 0 || episode != 0)
-                && (rel.season != Some(season) || rel.episode != Some(episode))
-            {
-                continue;
+            if season != 0 || episode != 0 {
+                if rel.season.is_some_and(|s| s != season)
+                    || rel.episode.is_some_and(|e| e != episode)
+                {
+                    continue;
+                }
+                if rel.season.is_none() && season > 0 {
+                    rel.season = Some(season);
+                }
+                if rel.episode.is_none() && episode > 0 {
+                    rel.episode = Some(episode);
+                }
             }
             if rel.mirrors.is_empty() {
                 let origin = item
@@ -171,13 +158,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                 };
                 rel = recovered;
             }
-            if let Some(url) = rel.direct_url() {
-                let base = url.split('?').next().unwrap_or(url).to_string();
-                if !base.is_empty() && !seen_urls.insert(base) {
-                    continue;
-                }
-            }
-            releases.push(rel);
+            push_unique_release(&mut releases, &mut seen_urls, rel);
         }
 
         if releases.is_empty() {
@@ -196,6 +177,38 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
 
         Ok(releases)
     }
+}
+
+fn has_cookie_header(release: &crate::providers::models::Release) -> bool {
+    release.mirrors.iter().any(|mirror| {
+        mirror
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+    })
+}
+
+fn push_unique_release(
+    releases: &mut Vec<crate::providers::models::Release>,
+    seen_urls: &mut std::collections::HashSet<String>,
+    rel: crate::providers::models::Release,
+) {
+    if let Some(url) = rel.direct_url() {
+        let base = url.split('?').next().unwrap_or(url).to_string();
+        if !base.is_empty() && !seen_urls.insert(base.clone()) {
+            if has_cookie_header(&rel)
+                && let Some(existing) = releases.iter_mut().find(|r| {
+                    !has_cookie_header(r)
+                        && r.direct_url()
+                            .is_some_and(|u| u.split('?').next().unwrap_or(u) == base)
+                })
+            {
+                *existing = rel;
+            }
+            return;
+        }
+    }
+    releases.push(rel);
 }
 
 use client::{MovieBoxClient, ScraperError};
@@ -221,12 +234,14 @@ impl MovieBoxClient {
         let path = if season == 0 && episode == 0 {
             format!(
                 "/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={}",
-                subject_id
+                enc_id(subject_id)
             )
         } else {
             format!(
                 "/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={}&se={}&ep={}",
-                subject_id, season, episode
+                enc_id(subject_id),
+                season,
+                episode
             )
         };
         self.get(&path).await
@@ -249,20 +264,24 @@ impl MovieBoxClient {
     pub async fn get_details(&self, subject_id: &str) -> Result<Value, ScraperError> {
         let path = format!(
             "/wefeed-mobile-bff/subject-api/get?subjectId={}",
-            subject_id
+            enc_id(subject_id)
         );
         let mut details = self.get(&path).await?;
 
+        let parse_stype = |v: &Value| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+        };
         let stype = details
             .get("subjectType")
-            .and_then(|s| s.as_i64())
-            .or_else(|| details.get("stype").and_then(|s| s.as_i64()))
+            .and_then(parse_stype)
+            .or_else(|| details.get("stype").and_then(parse_stype))
             .unwrap_or(1);
 
         if stype == 2 {
             let season_path = format!(
                 "/wefeed-mobile-bff/subject-api/season-info?subjectId={}",
-                subject_id
+                enc_id(subject_id)
             );
             if let Ok(season_info) = self.get(&season_path).await {
                 if let Value::Object(ref mut map) = details {
@@ -277,41 +296,9 @@ impl MovieBoxClient {
     pub async fn get_homepage(&self, tab_id: &str, page: usize) -> Result<Value, ScraperError> {
         let path = format!(
             "/wefeed-mobile-bff/tab-operating?page={}&tabId={}&version=",
-            page, tab_id
+            page,
+            enc_id(tab_id)
         );
-        self.get(&path).await
-    }
-
-    pub async fn get_resources(
-        &self,
-        subject_id: &str,
-        season: usize,
-        episode: usize,
-        page: usize,
-        resolution: Option<&str>,
-        per_page: usize,
-    ) -> Result<Value, ScraperError> {
-        let res_param = if let Some(r) = resolution {
-            if r.is_empty() {
-                String::new()
-            } else {
-                format!("&resolution={}", r)
-            }
-        } else {
-            String::new()
-        };
-
-        let path = if season == 0 && episode == 0 {
-            format!(
-                "/wefeed-mobile-bff/subject-api/resource?subjectId={}&page={}&perPage={}{}",
-                subject_id, page, per_page, res_param
-            )
-        } else {
-            format!(
-                "/wefeed-mobile-bff/subject-api/resource?subjectId={}&se={}&ep={}&page={}&perPage={}{}",
-                subject_id, season, episode, page, per_page, res_param
-            )
-        };
         self.get(&path).await
     }
 
@@ -338,48 +325,6 @@ impl MovieBoxClient {
         Ok((items, pager))
     }
 
-    pub async fn fetch_collection_resolutions(
-        &self,
-        subject_id: &str,
-    ) -> Result<Vec<u32>, ScraperError> {
-        let path = format!(
-            "/wefeed-mobile-bff/subject-api/resource?subjectId={}&page=1&perPage=20",
-            subject_id
-        );
-        let res = self.get(&path).await?;
-
-        let mut resolutions = Vec::new();
-        if let Some(cols) = res.get("collectionResolutions").and_then(|c| c.as_array()) {
-            for col in cols {
-                if let Some(r) = col.get("resolution").and_then(|v| v.as_u64()) {
-                    if r > 0 {
-                        resolutions.push(r as u32);
-                    }
-                }
-            }
-        }
-
-        if resolutions.is_empty() {
-            if let Some(list) = res.get("list").and_then(|l| l.as_array()) {
-                for item in list {
-                    if let Some(r) = item.get("resolution").and_then(|v| v.as_u64()) {
-                        let res_u32 = r as u32;
-                        if res_u32 > 0 && !resolutions.contains(&res_u32) {
-                            resolutions.push(res_u32);
-                        }
-                    }
-                }
-            }
-        }
-
-        resolutions.sort_by(|a, b| b.cmp(a));
-
-        if resolutions.is_empty() {
-            resolutions = vec![1080, 720, 480, 360];
-        }
-        Ok(resolutions)
-    }
-
     pub async fn get_ext_captions(
         &self,
         subject_id: &str,
@@ -387,10 +332,15 @@ impl MovieBoxClient {
     ) -> Result<Value, ScraperError> {
         let path = format!(
             "/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId={}&resourceId={}",
-            subject_id, resource_id
+            enc_id(subject_id),
+            enc_id(resource_id)
         );
         self.get(&path).await
     }
+}
+
+fn enc_id(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
 fn resource_position_path(subject_id: &str, resource_id: &str, failed_url: &str) -> String {
@@ -438,7 +388,11 @@ fn empty_streams_error(
 
 fn episode_resource_path(subject_id: &str, season: usize, episode: usize) -> String {
     format!(
-        "/wefeed-mobile-bff/subject-api/resource/v2?subjectId={subject_id}&page=1&perPage=20&all=0&startPosition=1&endPosition=1&pagerMode=2&resolution=0&se={season}&epFrom={episode}&epTo={episode}&isVip=true"
+        "/wefeed-mobile-bff/subject-api/resource/v2?subjectId={}&page=1&perPage=20&all=0&startPosition=1&endPosition=1&pagerMode=2&resolution=0&se={}&epFrom={}&epTo={}&isVip=true",
+        enc_id(subject_id),
+        season,
+        episode,
+        episode
     )
 }
 
@@ -458,12 +412,18 @@ pub fn resource_page_path(
     if season == 0 && episode == 0 {
         format!(
             "/wefeed-mobile-bff/subject-api/resource?subjectId={}&page={}&perPage=20{}",
-            subject_id, page, res_param
+            enc_id(subject_id),
+            page,
+            res_param
         )
     } else {
         format!(
             "/wefeed-mobile-bff/subject-api/resource?subjectId={}&se={}&ep={}&page={}&perPage=20{}",
-            subject_id, season, episode, page, res_param
+            enc_id(subject_id),
+            season,
+            episode,
+            page,
+            res_param
         )
     }
 }
@@ -562,5 +522,52 @@ mod tests {
         );
         let err = empty_streams_error(0, None);
         assert!(err.to_string().contains("No stream sources"));
+    }
+
+    #[test]
+    fn test_play_info_headers_beat_detector_and_resource_duplicates() {
+        let stream_url = "https://sbcdn7.hakunaymatata.com/low/480p/21508460/v1/377798/index.mpd";
+        let detector_payload = json!({
+            "title": "Obsession",
+            "resourceDetectors": [{
+                "downloadUrl": stream_url,
+                "resourceLink": "Obsession 480P",
+                "resourceId": "1001"
+            }]
+        });
+        let play_info_payload = json!({
+            "data": {
+                "title": "Obsession",
+                "streams": [{
+                    "id": "1001",
+                    "url": stream_url,
+                    "resolutions": "480",
+                    "format": "MP4",
+                    "signCookie": "Edge-Cache-Cookie=urlprefix=aHR0cHM6Ly9zYmNkbjc:sign=abc:t=1999999999"
+                }]
+            }
+        });
+
+        let mut releases = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for rel in
+            adapt::moviebox_detector_json_to_releases(&detector_payload, 0, 0, "TestAgent/1.0")
+        {
+            push_unique_release(&mut releases, &mut seen, rel);
+        }
+        for rel in
+            adapt::moviebox_play_info_json_to_releases(&play_info_payload, 0, 0, "TestAgent/1.0")
+        {
+            push_unique_release(&mut releases, &mut seen, rel);
+        }
+
+        assert_eq!(releases.len(), 1);
+        assert!(has_cookie_header(&releases[0]));
+        assert!(
+            releases[0].mirrors[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        );
     }
 }

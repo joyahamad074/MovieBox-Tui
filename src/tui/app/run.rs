@@ -24,14 +24,38 @@ impl App {
         let should_probe = self.state.image_supported;
         if self.state.image_picker.is_none() && should_probe {
             self.probe_terminal().await;
+            Self::drain_probe_replies().await;
         }
 
-        let mut events = EventHandler::new(Duration::from_millis(100));
+        let tick_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(100));
+        let mut events = EventHandler::new(tick_ms.clone());
 
         if self.state.active_provider == ProviderKind::MovieBox {
-            let client = self.service.client.clone();
+            let service = self.service.clone();
             tokio::spawn(async move {
-                let _ = client.init().await;
+                let _ = service.init_moviebox().await;
+            });
+        }
+
+        if !self.state.installed_addons.is_empty() {
+            let installed = self.state.installed_addons.clone();
+            let sender = self.action_sender.clone();
+            tokio::spawn(async move {
+                let client = crate::providers::addons::AddonClient::new();
+                let mut refreshed = installed.clone();
+                let mut changed = false;
+                for addon in &mut refreshed {
+                    if let Ok(manifest) = client.fetch_manifest(&addon.manifest_url).await {
+                        let before = addon.clone();
+                        addon.refresh_from_manifest(&manifest);
+                        if *addon != before {
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    sender.send(Action::AddonsRefreshed(refreshed)).ok();
+                }
             });
         }
 
@@ -50,44 +74,49 @@ impl App {
         }
         self.state.active_screen = Screen::Home;
 
-        self.state.available_players = crate::tui::player::detect();
-        if crate::player::has_graphical_display()
-            && std::env::var(crate::player::ENV_MOVIEBOX_PLAYER).is_err()
-            && self.state.default_player.as_deref().is_some_and(|p| {
+        let default_player_snapshot = self.state.default_player.clone();
+        let env_player_name = std::env::var(crate::player::ENV_MOVIEBOX_PLAYER).ok();
+        let sender = self.action_sender.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut players = crate::player::detect();
+            let is_android_name = |p: &str| {
                 p.eq_ignore_ascii_case("android")
                     || p.eq_ignore_ascii_case("androidintent")
                     || p.eq_ignore_ascii_case("android-intent")
-            })
-            && self
-                .state
-                .available_players
-                .iter()
-                .any(|&p| p != crate::tui::state::PlayerKind::AndroidIntent)
-        {
-            self.state.default_player = None;
-            self.persist_config();
-        }
-        let preferred = std::env::var(crate::player::ENV_MOVIEBOX_PLAYER)
-            .ok()
-            .and_then(|value| crate::tui::state::PlayerKind::parse(&value))
-            .or_else(|| {
-                self.state
-                    .default_player
+            };
+            let clear_android_default = crate::player::has_graphical_display()
+                && env_player_name.is_none()
+                && default_player_snapshot
                     .as_deref()
-                    .filter(|p| !p.eq_ignore_ascii_case("auto"))
-                    .and_then(crate::tui::state::PlayerKind::parse)
-            });
-        if let Some(preferred) = preferred
-            && let Some(index) = self
-                .state
-                .available_players
-                .iter()
-                .position(|&k| k == preferred)
-        {
-            let kind = self.state.available_players.remove(index);
-            self.state.available_players.insert(0, kind);
-        }
+                    .is_some_and(is_android_name)
+                && players
+                    .iter()
+                    .any(|&p| p != crate::tui::state::PlayerKind::AndroidIntent);
+            let preferred = env_player_name
+                .as_deref()
+                .and_then(crate::tui::state::PlayerKind::parse)
+                .or_else(|| {
+                    if clear_android_default {
+                        None
+                    } else {
+                        default_player_snapshot
+                            .as_deref()
+                            .filter(|p| !p.eq_ignore_ascii_case("auto"))
+                            .and_then(crate::tui::state::PlayerKind::parse)
+                    }
+                });
+            if let Some(preferred) = preferred
+                && let Some(index) = players.iter().position(|&k| k == preferred)
+            {
+                let kind = players.remove(index);
+                players.insert(0, kind);
+            }
+            sender
+                .send(Action::PlayersDetected(players, clear_android_default))
+                .ok();
+        });
         let mut last_window_title = String::new();
+        let mut deferred_reconcile_sent = false;
 
         loop {
             let want_beam =
@@ -125,25 +154,47 @@ impl App {
                 }
                 self.state.dirty = false;
             }
+            if !deferred_reconcile_sent {
+                deferred_reconcile_sent = true;
+                self.action_sender.send(Action::ReconcileHistory).ok();
+            }
+            {
+                let active = self.state.status_timer > 0
+                    || self.state.is_loading
+                    || self.state.download_progress.is_some()
+                    || !self.state.notifications.is_empty()
+                    || self.state.is_playing
+                    || self.state.is_resolving_playback
+                    || self.state.is_fetching_streams
+                    || self.state.pending_preview.is_some();
+                tick_ms.store(
+                    if active { 100 } else { 250 },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            if self.state.suspend_requested {
+                self.state.suspend_requested = false;
+                self.perform_suspend(terminal).await;
+            }
 
             tokio::select! {
                 Some(action) = events.next() => {
                     if let Some(quit) = self.handle_action(action).await {
-                        return Ok(quit);
+                        self.stop_download_gracefully().await; crate::tui::state::kill_all_playback_processes(); self.flush_persist_config().await; return Ok(quit);
                     }
                     while let Ok(action) = events.try_recv() {
                         if let Some(quit) = self.handle_action(action).await {
-                            return Ok(quit);
+                            self.stop_download_gracefully().await; crate::tui::state::kill_all_playback_processes(); self.flush_persist_config().await; return Ok(quit);
                         }
                     }
                 }
                 Some(action) = self.action_receiver.recv() => {
                     if let Some(quit) = self.handle_action(action).await {
-                        return Ok(quit);
+                        self.stop_download_gracefully().await; crate::tui::state::kill_all_playback_processes(); self.flush_persist_config().await; return Ok(quit);
                     }
                     while let Ok(action) = self.action_receiver.try_recv() {
                         if let Some(quit) = self.handle_action(action).await {
-                            return Ok(quit);
+                            self.stop_download_gracefully().await; crate::tui::state::kill_all_playback_processes(); self.flush_persist_config().await; return Ok(quit);
                         }
                     }
                 }
@@ -151,16 +202,58 @@ impl App {
         }
     }
 
+    pub(super) async fn perform_suspend<B>(&mut self, terminal: &mut ratatui::Terminal<B>)
+    where
+        B: ratatui::backend::Backend,
+    {
+        if !crate::config::is_termux_environment() {
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::event::PopKeyboardEnhancementFlags
+            );
+        }
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::cursor::SetCursorStyle::DefaultUserShape,
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::event::DisableMouseCapture,
+            crossterm::event::DisableFocusChange,
+            crossterm::event::DisableBracketedPaste,
+            crossterm::cursor::Show
+        );
+        let _ = crossterm::terminal::disable_raw_mode();
+        #[cfg(unix)]
+        unsafe {
+            libc::raise(libc::SIGTSTP);
+        }
+        let _ = crossterm::terminal::enable_raw_mode();
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::terminal::EnterAlternateScreen,
+            crossterm::event::EnableMouseCapture,
+            crossterm::event::EnableFocusChange,
+            crossterm::event::EnableBracketedPaste
+        );
+        if !crate::config::is_termux_environment() {
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::event::PushKeyboardEnhancementFlags(
+                    crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | crossterm::event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                )
+            );
+        }
+        self.state.cursor_beam = false;
+        let _ = terminal.clear();
+        self.state.clear_terminal_before_draw = true;
+        self.state.dirty = true;
+    }
+
     pub(super) async fn probe_terminal(&mut self) {
         use ratatui_image::picker::{Capability, ProtocolType};
 
         match Self::forced_protocol() {
             Some(ForcedProtocol::None) => {
-                self.state.image_supported = false;
-                self.state.image_picker = None;
-                return;
-            }
-            Some(ForcedProtocol::Type(ProtocolType::Halfblocks)) => {
                 self.state.image_supported = false;
                 self.state.image_picker = None;
                 return;
@@ -260,24 +353,34 @@ impl App {
         .unwrap_or_default()
     }
 
-    fn forced_protocol() -> Option<ForcedProtocol> {
-        match std::env::var("MOVIEBOX_IMAGE_PROTOCOL")
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "none" | "off" | "false" => Some(ForcedProtocol::None),
+    async fn drain_probe_replies() {
+        let _ = tokio::task::spawn_blocking(|| {
+            let deadline = std::time::Instant::now() + Duration::from_millis(150);
+            while std::time::Instant::now() < deadline {
+                match crossterm::event::poll(Duration::from_millis(30)) {
+                    Ok(true) => {
+                        let _ = crossterm::event::read();
+                    }
+                    _ => break,
+                }
+            }
+        })
+        .await;
+    }
 
-            "sixel" => Some(ForcedProtocol::Type(
+    fn forced_protocol() -> Option<ForcedProtocol> {
+        match crate::tui::terminal::parse_forced_image_protocol()? {
+            None => Some(ForcedProtocol::None),
+            Some("sixel") => Some(ForcedProtocol::Type(
                 ratatui_image::picker::ProtocolType::Sixel,
             )),
-            "kitty" => Some(ForcedProtocol::Type(
+            Some("kitty") => Some(ForcedProtocol::Type(
                 ratatui_image::picker::ProtocolType::Kitty,
             )),
-            "iterm2" => Some(ForcedProtocol::Type(
+            Some("iterm2") => Some(ForcedProtocol::Type(
                 ratatui_image::picker::ProtocolType::Iterm2,
             )),
-            _ => None,
+            Some(_) => None,
         }
     }
 
@@ -340,8 +443,16 @@ impl App {
             self.state.dirty = true;
         }
         match action {
+            Action::InsertText(text) => {
+                self.handle_paste(text);
+            }
+
+            Action::Suspend => {
+                self.state.suspend_requested = true;
+            }
+
             Action::Quit => {
-                self.request_tasks.cancel_all();
+                self.request_tasks.cancel_all_but_download();
                 self.state
                     .cancel_download
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -364,6 +475,13 @@ impl App {
                     let delta = 3 * if up { -1i32 } else { 1 };
                     self.state.help_scroll =
                         (self.state.help_scroll as i32 + delta).max(0) as usize;
+                    return None;
+                }
+                if self.state.has_active_modal()
+                    && !self.state.player_picker_popup
+                    && !self.state.subtitle_popup
+                    && !self.state.is_download_subtitle_popup
+                {
                     return None;
                 }
                 let steps = if self.state.active_screen == Screen::Home
@@ -392,7 +510,6 @@ impl App {
             | Action::Refresh
             | Action::ClearCache
             | Action::CacheCleared(..)
-            | Action::ToggleThemePopup
             | Action::SelectTheme(..)
             | Action::ShowBrowseMenu
             | Action::SetStatus(..)
@@ -407,6 +524,8 @@ impl App {
             | Action::SettingsActivateRow
             | Action::SettingsResetDownloadDir
             | Action::ToggleProvider(..)
+            | Action::PlayersDetected(..)
+            | Action::AddonsRefreshed(..)
             | Action::CheckBdixNetwork
             | Action::BdixProbeResult { .. } => {
                 self.handle_system(action).await;
@@ -426,6 +545,7 @@ impl App {
             | Action::ShowAddonManager
             | Action::AddonAddManifest(..)
             | Action::AddonToggleEnabled(..)
+            | Action::AddonInstalled(..)
             | Action::AddonRemove(..)
             | Action::AddonInputToggle(..) => {
                 self.handle_addons(action).await;
@@ -458,13 +578,13 @@ impl App {
             | Action::DetailsSuccess(..)
             | Action::DetailsFailure(..)
             | Action::FetchPreview(..)
+            | Action::FetchPreviewNow(..)
             | Action::PreviewSuccess(..)
             | Action::PreviewFailure(..)
             | Action::FetchEpisodeStreams { .. }
             | Action::EpisodeStreamsReady(..)
             | Action::EpisodeStreamsFailed(..)
             | Action::InitStreamPool(..)
-            | Action::StreamPoolInitialized(..)
             | Action::PosterSuccess(..)
             | Action::SearchPosterLoaded(..) => {
                 self.handle_requests(action).await;
@@ -477,6 +597,7 @@ impl App {
             | Action::DispatchPlayback(..)
             | Action::MarkWatched(..)
             | Action::UpdateProgress { .. }
+            | Action::RecordPlaybackStart { .. }
             | Action::ReconcileHistory
             | Action::PlayerCrashed(..)
             | Action::PlayerExited => {
@@ -549,14 +670,16 @@ impl App {
         self.draw_subtitle_picker(frame, area);
         self.draw_update_modal(frame, area);
         self.draw_updating_modal(frame, area);
-        crate::tui::overlay::notifications(
-            frame,
-            area,
-            &self.state.notifications,
-            &self.theme,
-            self.state.basic_terminal,
-            self.state.download_progress.is_some(),
-        );
+        if !self.state.show_help && !self.state.show_overview_modal {
+            crate::tui::overlay::notifications(
+                frame,
+                area,
+                &self.state.notifications,
+                &self.theme,
+                self.state.basic_terminal,
+                self.state.download_progress.is_some(),
+            );
+        }
     }
 
     pub fn split_main_and_download(area: ratatui::layout::Rect) -> [ratatui::layout::Rect; 2] {
@@ -608,20 +731,24 @@ impl App {
                 return true;
             }
 
+            let mul = if self.state.basic_terminal { "x" } else { "×" };
             if area.width < 25 || area.height < 5 {
-                let p = Paragraph::new(format!("{}×{} (min 50×14)", area.width, area.height))
-                    .style(self.theme.lavender)
-                    .alignment(Alignment::Center);
+                let p = Paragraph::new(format!(
+                    "{}{mul}{} (min 50{mul}14)",
+                    area.width, area.height
+                ))
+                .style(self.theme.lavender)
+                .alignment(Alignment::Center);
                 frame.render_widget(p, area);
                 return true;
             }
 
             let msg_lines = vec![
                 Line::from(format!(
-                    "Terminal too small ({}×{}).",
+                    "Terminal too small ({}{mul}{}).",
                     area.width, area.height
                 )),
-                Line::from("Minimum required size: 50×14"),
+                Line::from(format!("Minimum required size: 50{mul}14")),
                 Line::from("Enlarge terminal window."),
             ];
 
@@ -636,6 +763,7 @@ impl App {
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
+                        .border_type(crate::tui::overlay::border_type(self.state.basic_terminal))
                         .border_style(self.theme.border),
                 )
                 .alignment(Alignment::Center);
@@ -986,10 +1114,10 @@ impl App {
                     area,
                     self.state.settings_category,
                     &raw_items,
-                    16,
+                    33,
                 )
             } else {
-                crate::tui::overlay::picker_layout(area, &raw_items, "Apply", 16)
+                crate::tui::overlay::picker_layout(area, &raw_items, "Apply", 33)
             };
 
             crate::tui::overlay::picker_with_lines_at(
@@ -1000,9 +1128,9 @@ impl App {
                 &raw_items,
                 &mut self.state.theme_list_state,
                 crate::tui::overlay::PickerSpec {
-                    title: "",
+                    title: " Theme ",
                     confirm_label: "Apply",
-                    minimum_width: 16,
+                    minimum_width: 33,
                     show_counter: false,
                 },
                 &self.theme,
@@ -1063,7 +1191,7 @@ impl App {
                 area,
                 self.state.settings_category,
                 &raw_items,
-                20,
+                34,
             );
             crate::tui::overlay::picker_with_lines_at(
                 frame,
@@ -1073,9 +1201,9 @@ impl App {
                 &raw_items,
                 &mut self.state.sources_list_state,
                 crate::tui::overlay::PickerSpec {
-                    title: "",
+                    title: " Streaming Sources ",
                     confirm_label: "Toggle",
-                    minimum_width: 20,
+                    minimum_width: 34,
                     show_counter: false,
                 },
                 &self.theme,
@@ -1087,7 +1215,7 @@ impl App {
         if self.state.player_picker_popup {
             let raw_items = self
                 .state
-                .available_players
+                .effective_picker_players()
                 .iter()
                 .map(|k| k.label().to_string())
                 .collect::<Vec<_>>();
@@ -1101,10 +1229,10 @@ impl App {
                     area,
                     self.state.settings_category,
                     &raw_items,
-                    10,
+                    34,
                 )
             } else {
-                crate::tui::overlay::picker_layout(area, &raw_items, confirm_label, 10)
+                crate::tui::overlay::picker_padded_layout(area, &raw_items, confirm_label, 34)
             };
             crate::tui::overlay::picker_at(
                 frame,
@@ -1113,9 +1241,9 @@ impl App {
                 &raw_items,
                 &mut self.state.player_picker_state,
                 crate::tui::overlay::PickerSpec {
-                    title: "",
+                    title: " Player ",
                     confirm_label,
-                    minimum_width: 10,
+                    minimum_width: 34,
                     show_counter: false,
                 },
                 &self.theme,
@@ -1144,7 +1272,7 @@ impl App {
                 crate::tui::overlay::PickerSpec {
                     title: "Subtitles",
                     confirm_label,
-                    minimum_width: 20,
+                    minimum_width: 36,
                     show_counter: true,
                 },
                 &self.theme,
@@ -1195,14 +1323,14 @@ impl App {
                     if is_compact_modal {
                         vec![
                             Span::styled("[b]", self.theme.shortcut),
-                            Span::styled(" Copy ", self.theme.text),
+                            Span::styled(" Show ", self.theme.text),
                             Span::styled("[o]", self.theme.shortcut),
                             Span::styled(" GitHub", self.theme.text),
                         ]
                     } else {
                         vec![
                             Span::styled("[b]", self.theme.shortcut),
-                            Span::styled(" Copy Command ──── ", self.theme.text),
+                            Span::styled(" Show Command ──── ", self.theme.text),
                             Span::styled("[o]", self.theme.shortcut),
                             Span::styled(" GitHub", self.theme.text),
                         ]
@@ -1212,22 +1340,20 @@ impl App {
                     if is_compact_modal {
                         vec![
                             Span::styled("[s]", self.theme.shortcut),
-                            Span::styled(" Copy ", self.theme.text),
+                            Span::styled(" Show ", self.theme.text),
                             Span::styled("[o]", self.theme.shortcut),
                             Span::styled(" GitHub", self.theme.text),
                         ]
                     } else {
                         vec![
                             Span::styled("[s]", self.theme.shortcut),
-                            Span::styled(" Copy Command ──── ", self.theme.text),
+                            Span::styled(" Show Command ──── ", self.theme.text),
                             Span::styled("[o]", self.theme.shortcut),
                             Span::styled(" GitHub", self.theme.text),
                         ]
                     }
                 }
                 crate::updater::apply::InstallationEnvironment::Termux
-                | crate::updater::apply::InstallationEnvironment::Flatpak
-                | crate::updater::apply::InstallationEnvironment::Snap
                 | crate::updater::apply::InstallationEnvironment::ReadOnly => vec![
                     Span::styled("[o]", self.theme.shortcut),
                     Span::styled(" Open GitHub", self.theme.text),
@@ -1252,12 +1378,16 @@ impl App {
                 }
             };
 
+            let mut bottom_spans = vec![Span::raw(" ")];
+            bottom_spans.extend(buttons);
+            bottom_spans.push(Span::raw(" "));
+
             let inner_area = crate::tui::widgets::ModalFrame::new(
                 &title_str,
                 &self.theme,
                 self.state.basic_terminal,
             )
-            .title_bottom(Line::from(buttons))
+            .title_bottom(Line::from(bottom_spans))
             .render(frame, popup_area, area);
 
             let mut text = vec![Line::from("")];
@@ -1265,7 +1395,7 @@ impl App {
                 crate::updater::apply::InstallationEnvironment::Homebrew => {
                     text.push(Line::from(vec![
                         Span::raw("  "),
-                        Span::styled("Homebrew Managed • Run: ", self.theme.text_dim),
+                        Span::styled("Homebrew Managed — Run: ", self.theme.text_dim),
                         Span::styled(
                             "brew upgrade moviebox-tui",
                             self.theme
@@ -1278,7 +1408,7 @@ impl App {
                 crate::updater::apply::InstallationEnvironment::Scoop => {
                     text.push(Line::from(vec![
                         Span::raw("  "),
-                        Span::styled("Scoop Managed • Run: ", self.theme.text_dim),
+                        Span::styled("Scoop Managed — Run: ", self.theme.text_dim),
                         Span::styled(
                             "scoop update moviebox-tui",
                             self.theme
@@ -1292,24 +1422,7 @@ impl App {
                     text.push(Line::from(vec![
                         Span::raw("  "),
                         Span::styled(
-                            "Termux / Android • Re-run installer script to update",
-                            self.theme.accent,
-                        ),
-                    ]));
-                    text.push(Line::from(""));
-                }
-                crate::updater::apply::InstallationEnvironment::Flatpak => {
-                    text.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled("Flatpak sandbox • Run: flatpak update", self.theme.accent),
-                    ]));
-                    text.push(Line::from(""));
-                }
-                crate::updater::apply::InstallationEnvironment::Snap => {
-                    text.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(
-                            "Snap sandbox • Run: sudo snap refresh moviebox-tui",
+                            "Termux / Android: Re-run installer script to update",
                             self.theme.accent,
                         ),
                     ]));
@@ -1319,7 +1432,7 @@ impl App {
                     text.push(Line::from(vec![
                         Span::raw("  "),
                         Span::styled(
-                            "Binary is read-only • Update via package manager",
+                            "Binary is read-only: Update via package manager",
                             self.theme.accent,
                         ),
                     ]));
@@ -1469,7 +1582,7 @@ impl App {
         use ratatui::widgets::Paragraph;
 
         let width = 42.min(area.width.saturating_sub(4)).max(32);
-        let height = 5.min(area.height.saturating_sub(2)).max(3);
+        let height = 6.min(area.height.saturating_sub(2)).max(3);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let search_y = crate::tui::overlay::home_search_y(area);
         let y = search_y.min(area.bottom().saturating_sub(height));
@@ -1499,15 +1612,24 @@ impl App {
             .as_deref()
             .unwrap_or("Applying update...");
 
-        let action_text = if progress_msg.contains("SHA256") || progress_msg.contains("checksum") {
-            "Verifying checksum"
-        } else if progress_msg.contains("Extracting") || progress_msg.contains("Applying") {
-            "Installing binary"
+        let action_text = if progress_msg.contains("Cancelling") {
+            "Cancelling update..."
+        } else if progress_msg.contains("SHA256")
+            || progress_msg.contains("SHA-256")
+            || progress_msg.contains("checksum")
+            || progress_msg.contains("signature")
+        {
+            "Verifying release (Esc cancels)"
+        } else if progress_msg.contains("Extracting")
+            || progress_msg.contains("Applying")
+            || progress_msg.contains("Verifying staged")
+        {
+            "Installing binary (Esc cancels)"
         } else {
-            "Downloading release"
+            "Downloading release (Esc cancels)"
         };
 
-        let text = vec![
+        let mut text = vec![
             Line::from(""),
             Line::from(vec![
                 Span::styled(
@@ -1522,8 +1644,14 @@ impl App {
                 ),
             ])
             .alignment(Alignment::Center),
-            Line::from(""),
         ];
+        if progress_msg.contains('%') {
+            text.push(
+                Line::from(Span::styled(progress_msg.to_string(), self.theme.text_dim))
+                    .alignment(Alignment::Center),
+            );
+        }
+        text.push(Line::from(""));
         let popup = Paragraph::new(text);
         frame.render_widget(popup, inner_area);
     }

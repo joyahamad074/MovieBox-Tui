@@ -66,25 +66,6 @@ pub struct SearchResult {
     pub provider: ProviderKind,
 }
 
-impl SearchResult {
-    pub fn from_catalog_item(item: CatalogItem) -> Self {
-        Self {
-            id: item.id.value,
-            title: item.title,
-            stype: if item.media_type == MediaType::Series {
-                2
-            } else {
-                1
-            },
-            release_year: item.year.unwrap_or_default(),
-            cover_url: item.poster_url,
-            season: 0,
-            episode: 1,
-            provider: item.id.provider,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BrowseMetric {
     Trending,
@@ -173,7 +154,7 @@ impl NotificationKind {
             NotificationKind::Info => Duration::from_secs(4),
             NotificationKind::Success => Duration::from_secs(5),
             NotificationKind::Warning => Duration::from_secs(7),
-            NotificationKind::Error => Duration::from_secs(10),
+            NotificationKind::Error => Duration::from_secs(60),
         }
     }
 }

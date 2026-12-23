@@ -1,7 +1,56 @@
 use crate::providers::models::ProviderKind;
 use ratatui::widgets::{ListState, TableState};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 pub use crate::player::PlayerKind;
+
+pub static PLAYBACK_PIDS: LazyLock<Mutex<Vec<u32>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn register_playback_pid(pid: u32) {
+    if let Ok(mut pids) = PLAYBACK_PIDS.lock()
+        && !pids.contains(&pid)
+    {
+        pids.push(pid);
+    }
+}
+
+pub fn unregister_playback_pid(pid: u32) {
+    if let Ok(mut pids) = PLAYBACK_PIDS.lock() {
+        pids.retain(|p| *p != pid);
+    }
+}
+
+pub fn kill_all_playback_processes() {
+    QUIT_REQUESTED.store(true, Ordering::SeqCst);
+    let pids: Vec<u32> = PLAYBACK_PIDS
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default();
+    for pid in pids {
+        kill_pid_tree(pid);
+    }
+}
+
+fn kill_pid_tree(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(crate::player::CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -177,6 +226,8 @@ pub struct AppState {
         lru::LruCache<String, ((u16, u16), ratatui_image::protocol::Protocol)>,
     pub poster_fetch_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     pub in_flight_posters: std::collections::HashSet<String>,
+    pub poster_generations: std::collections::HashMap<String, u64>,
+    pub poster_fetch_seq: u64,
     pub search_list_state: TableState,
 
     pub selected_details: Option<MediaDetails>,
@@ -250,6 +301,10 @@ pub struct AppState {
     pub last_resize_time: Option<(std::time::Instant, u16, u16)>,
     pub player_picker_popup: bool,
     pub player_picker_state: ListState,
+    pub player_picker_players: Vec<crate::tui::state::PlayerKind>,
+    pub pending_history_delete: Option<(String, std::time::Instant)>,
+    pub pending_preview: Option<(String, std::time::Instant)>,
+    pub suspend_requested: bool,
     pub settings_player_picker: bool,
     pub available_players: Vec<PlayerKind>,
     pub default_player: Option<String>,
@@ -280,7 +335,7 @@ pub struct AppState {
     pub cancel_download: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub download_dir: Option<std::path::PathBuf>,
 
-    pub download_queue: std::collections::VecDeque<(usize, usize)>,
+    pub download_queue: std::collections::VecDeque<(String, usize, usize)>,
     pub download_queue_total: usize,
 
     pub language_chosen: bool,
@@ -304,6 +359,7 @@ pub struct AppState {
     pub bdix_circleftp_enabled: bool,
     pub bdix_dhakaflix_enabled: bool,
     pub bdix_probed: bool,
+    pub bdix_probe_epoch: u64,
     pub streaming_enabled: bool,
 
     pub is_tv_mode: bool,
@@ -311,6 +367,7 @@ pub struct AppState {
     pub tv_config_popup: bool,
     pub tv_channels: Vec<crate::providers::tv::Channel>,
     pub tv_playlists: Vec<String>,
+    pub tv_generation: u64,
     pub tv_manager_selected: usize,
     pub tv_input_active: bool,
     pub tv_input_buffer: crate::tui::text::TextInputBuffer,
@@ -355,6 +412,8 @@ impl Default for AppState {
             search_poster_protocols: lru::LruCache::new(cache_capacity(128)),
             poster_fetch_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             in_flight_posters: std::collections::HashSet::new(),
+            poster_generations: std::collections::HashMap::new(),
+            poster_fetch_seq: 0,
             search_list_state: TableState::default(),
             basic_terminal: crate::tui::terminal::uses_basic_ui(),
             selected_details: None,
@@ -423,6 +482,10 @@ impl Default for AppState {
             last_resize_time: None,
             player_picker_popup: false,
             player_picker_state: ListState::default(),
+            player_picker_players: Vec::new(),
+            pending_history_delete: None,
+            pending_preview: None,
+            suspend_requested: false,
             settings_player_picker: false,
             available_players: Vec::new(),
             default_player: None,
@@ -476,12 +539,14 @@ impl Default for AppState {
             bdix_circleftp_enabled: false,
             bdix_dhakaflix_enabled: false,
             bdix_probed: false,
+            bdix_probe_epoch: 0,
             streaming_enabled: true,
             is_tv_mode: false,
             tv_enabled: true,
             tv_config_popup: false,
             tv_channels: Vec::new(),
             tv_playlists: Vec::new(),
+            tv_generation: 0,
             tv_manager_selected: 0,
             tv_input_active: false,
             tv_input_buffer: crate::tui::text::TextInputBuffer::new(),
@@ -492,7 +557,7 @@ impl Default for AppState {
             addon_manager_selected: 0,
             addon_input_active: false,
             addon_input_buffer: crate::tui::text::TextInputBuffer::new(),
-            history: crate::history::HistoryManager::new(),
+            history: crate::history::HistoryManager::new_deferred(),
             favorites: crate::favorites::FavoritesManager::new(),
             favorites_focus: false,
             home_deck_tab: HomeDeckTab::default(),
@@ -528,6 +593,8 @@ impl AppState {
         self.subtitle_popup = false;
         self.is_download_subtitle_popup = false;
         self.player_picker_popup = false;
+        self.player_picker_players.clear();
+        self.pending_preview = None;
         self.is_resolving_playback = false;
         self.is_waiting_for_download_stream = false;
         self.pending_play_link = None;
@@ -544,6 +611,8 @@ impl AppState {
         self.pending_episode_fetch = None;
         self.poster_image = None;
         self.poster_protocol = None;
+        self.auto_play_on_ready = false;
+        self.reset_download_queue();
     }
 
     pub fn set_mode(&mut self, mode: AppMode) {
@@ -576,6 +645,14 @@ impl AppState {
             .as_deref()
             .map(|id| self.provider_for_subject(id))
             .unwrap_or(self.active_provider)
+    }
+
+    pub fn effective_picker_players(&self) -> &[PlayerKind] {
+        if self.player_picker_players.is_empty() {
+            &self.available_players
+        } else {
+            &self.player_picker_players
+        }
     }
 
     pub fn is_selected_details_favorited(&self) -> bool {
@@ -726,8 +803,13 @@ impl AppState {
 
     pub fn result_metrics(&self, results_height: u16, results_width: u16) -> ResultMetrics {
         let max_rows = results_height.saturating_sub(1).max(3);
-        let poster_rows_eff = self.poster_rows.max(3).min(max_rows);
-        let row_height = poster_rows_eff.saturating_add(1).max(4);
+        let narrow = results_width < 70;
+        let poster_rows_eff = if narrow {
+            self.poster_rows.max(2).min(max_rows.min(2))
+        } else {
+            self.poster_rows.max(3).min(max_rows)
+        };
+        let row_height = poster_rows_eff.saturating_add(1);
         let columns = crate::tui::state::result_columns_for(results_width);
         let total_gutters = columns.saturating_sub(1);
         let usable_width = results_width.saturating_sub(total_gutters);
@@ -821,6 +903,7 @@ impl AppState {
     }
 
     pub fn clear_search_state(&mut self) {
+        self.active_search_request += 1;
         self.search_query.clear();
         self.search_results.clear();
         self.search_error = None;
@@ -828,6 +911,7 @@ impl AppState {
         self.suggest_cache.clear();
         self.suggest_index = None;
         self.search_preview = None;
+        self.pending_preview = None;
         self.preview_loading = false;
         self.active_browse_preset = None;
         self.active_addon_catalog = None;
@@ -959,14 +1043,6 @@ impl AppState {
         }
     }
 
-    pub fn loading_dots(&self) -> &'static str {
-        match (self.tick_count / 4) % 4 {
-            0 => "",
-            1 => ".",
-            2 => "..",
-            _ => "...",
-        }
-    }
     pub fn settings_next_category(&mut self) {
         self.settings_category = self.settings_category.next();
         self.settings_selected_row = 0;
@@ -1094,11 +1170,44 @@ impl AppState {
         self.search_poster_protocols.clear();
         self.failed_posters.clear();
         self.in_flight_posters.clear();
+        self.poster_generations.clear();
     }
 
     pub fn clear_poster_protocols(&mut self) {
         self.poster_protocol = None;
         self.search_poster_protocols.clear();
+    }
+
+    pub fn enqueue_season_download(&mut self, subject_id: &str, season: usize, episodes: &[usize]) {
+        self.download_queue.clear();
+        for &ep in episodes {
+            self.download_queue
+                .push_back((subject_id.to_string(), season, ep));
+        }
+        self.download_queue_total = self.download_queue.len();
+    }
+
+    pub fn reset_download_queue(&mut self) {
+        self.is_waiting_for_download_stream = false;
+        self.download_queue.clear();
+        self.download_queue_total = 0;
+        self.season_subtitle_preference = None;
+    }
+
+    pub fn finish_download_queue(&mut self) -> Option<usize> {
+        if self.download_queue_total > 0 {
+            let total = self.download_queue_total;
+            self.download_queue_total = 0;
+            self.season_subtitle_preference = None;
+            Some(total)
+        } else {
+            None
+        }
+    }
+
+    pub fn download_queue_completed_count(&self) -> usize {
+        self.download_queue_total
+            .saturating_sub(self.download_queue.len() + 1)
     }
 }
 

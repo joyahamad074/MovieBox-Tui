@@ -6,20 +6,6 @@ use ratatui::{
 use crate::providers::models::ProviderKind;
 use crate::tui::theme::Theme;
 
-pub fn resolution_label(resolution: i64) -> &'static str {
-    match resolution {
-        -1 => "Multi",
-        2160 | 4320 => "4K",
-        1080 => "1080p",
-        720 => "720p",
-        540 => "540p",
-        480 | 576 => "480p",
-        360 => "360p",
-        _ if resolution > 0 => "HD",
-        _ => "SD",
-    }
-}
-
 pub fn resolution_badge_spans<'a>(
     resolution: i64,
     theme: &'a Theme,
@@ -53,6 +39,7 @@ pub fn resolution_badge_spans<'a>(
             480 | 540 | 576 => " 480p  ",
             360 => " 360p  ",
             _ if resolution > 0 => "  HD   ",
+            0 => "  ?    ",
             _ => "  SD   ",
         };
         let badge_bg = theme.surface0_color();
@@ -72,6 +59,7 @@ pub fn resolution_badge_spans<'a>(
             480 | 540 | 576 => ("[480p]", theme.text_dim.add_modifier(Modifier::BOLD)),
             360 => ("[360p]", theme.text_dim.add_modifier(Modifier::BOLD)),
             _ if resolution > 0 => ("[HD]", theme.text.add_modifier(Modifier::BOLD)),
+            0 => ("[?]", theme.text_dim),
             _ => ("[SD]", theme.text_dim),
         };
         return vec![Span::styled(format!("{:<7}", label), style), Span::raw(" ")];
@@ -134,6 +122,11 @@ pub fn resolution_badge_spans<'a>(
             theme.surface2_color(),
             theme.text.fg.unwrap_or(theme.base),
             "  HD   ",
+        ),
+        0 => (
+            theme.surface2_color(),
+            theme.text_dim.fg.unwrap_or(theme.base),
+            "  ?    ",
         ),
         _ => (
             theme.surface2_color(),
@@ -468,18 +461,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_resolution_label() {
-        assert_eq!(resolution_label(-1), "Multi");
-        assert_eq!(resolution_label(4320), "4K");
-        assert_eq!(resolution_label(2160), "4K");
-        assert_eq!(resolution_label(1080), "1080p");
-        assert_eq!(resolution_label(720), "720p");
-        assert_eq!(resolution_label(480), "480p");
-        assert_eq!(resolution_label(576), "480p");
-        assert_eq!(resolution_label(360), "360p");
-        assert_eq!(resolution_label(0), "SD");
-    }
     #[test]
     fn test_render_media_tag_spans() {
         let theme = Theme::default();

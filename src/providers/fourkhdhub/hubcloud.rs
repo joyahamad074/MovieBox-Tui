@@ -10,19 +10,20 @@ static SEL_DOWNLOAD: LazyLock<Selector> = LazyLock::new(|| {
 });
 static SEL_LINKS: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href]").unwrap());
 
+async fn capped_page_text(resp: reqwest::Response) -> Result<String, FourKHdHubError> {
+    crate::net::read_capped_text(resp, 8 * 1024 * 1024)
+        .await
+        .map_err(FourKHdHubError::Parse)
+}
+
 pub async fn resolve(
     client: &reqwest::Client,
     drive_url: &str,
     intent: ResolutionIntent,
 ) -> Result<Vec<(String, String, Vec<(String, String)>)>, FourKHdHubError> {
     validate_resolver_url(drive_url)?;
-    let drive_html = client
-        .get(drive_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let drive_html =
+        capped_page_text(client.get(drive_url).send().await?.error_for_status()?).await?;
     let resolver_url = {
         let document = Html::parse_document(&drive_html);
         document
@@ -32,14 +33,10 @@ pub async fn resolve(
             .map(str::to_string)
             .ok_or_else(|| FourKHdHubError::Parse("HubCloud resolver link missing".into()))?
     };
+    validate_public_https_page(&resolver_url)?;
 
-    let resolver_html = client
-        .get(&resolver_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let resolver_html =
+        capped_page_text(client.get(&resolver_url).send().await?.error_for_status()?).await?;
     let resolver = Html::parse_document(&resolver_html);
 
     let mut candidates = extract_script_pixeldrain_urls(&resolver_html)
@@ -95,13 +92,7 @@ pub async fn resolve_hubdrive(
     intent: ResolutionIntent,
 ) -> Result<Vec<(String, String, Vec<(String, String)>)>, FourKHdHubError> {
     validate_hubdrive_url(drive_url)?;
-    let html = client
-        .get(drive_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let html = capped_page_text(client.get(drive_url).send().await?.error_for_status()?).await?;
     let hubcloud_url = extract_hubcloud_drive_url(&html)
         .ok_or_else(|| FourKHdHubError::Parse("HubDrive HubCloud mirror missing".into()))?;
     resolve(client, &hubcloud_url, intent).await
@@ -113,13 +104,7 @@ pub async fn resolve_greenmotors(
     intent: ResolutionIntent,
 ) -> Result<Vec<(String, String, Vec<(String, String)>)>, FourKHdHubError> {
     validate_greenmotors_url(drive_url)?;
-    let html = client
-        .get(drive_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let html = capped_page_text(client.get(drive_url).send().await?.error_for_status()?).await?;
     let target_url = unpack_greenmotors_url(&html)
         .ok_or_else(|| FourKHdHubError::Parse("GreenMotors mirror target missing".into()))?;
     if target_url.contains("hubcloud.") {
@@ -135,7 +120,8 @@ fn validate_greenmotors_url(raw: &str) -> Result<(), FourKHdHubError> {
     let url = Url::parse(raw).map_err(|_| FourKHdHubError::InvalidUrl(raw.into()))?;
     let host = url.host_str().unwrap_or_default();
     if url.scheme() != "https"
-        || (!host.contains("greenmotors.") && !host.contains("greenmountmotors."))
+        || (!host_matches_brand(host, "greenmotors")
+            && !host_matches_brand(host, "greenmountmotors"))
     {
         return Err(FourKHdHubError::InvalidUrl(raw.into()));
     }
@@ -217,13 +203,17 @@ fn extract_hubcloud_drive_url(html: &str) -> Option<String> {
         let raw = node.value().attr("href")?;
         let url = Url::parse(raw).ok()?;
         let host = url.host_str()?;
-        (host.contains("hubcloud.") && url.path().starts_with("/drive/")).then(|| url.to_string())
+        (host_matches_brand(host, "hubcloud") && url.path().starts_with("/drive/"))
+            .then(|| url.to_string())
     })
 }
 
 fn unwrap_watch_online_url(raw: &str) -> Option<String> {
     let url = Url::parse(raw).ok()?;
-    if url.host_str().is_some_and(|h| h.contains("pages.dev")) {
+    if url
+        .host_str()
+        .is_some_and(|h| h == "pages.dev" || h.ends_with(".pages.dev"))
+    {
         let b64 = url
             .query_pairs()
             .find(|(k, _)| k == "u")
@@ -275,7 +265,7 @@ fn extract_script_pixeldrain_urls(html: &str) -> Vec<String> {
 fn pixeldrain_api_url(raw: &str) -> Option<String> {
     let url = Url::parse(raw).ok()?;
     let host = url.host_str()?;
-    if !host.contains("pixeldrain.") {
+    if !host_matches_brand(host, "pixeldrain") {
         return None;
     }
     let id = if let Some(stripped) = url.path().strip_prefix("/u/") {
@@ -294,10 +284,40 @@ fn pixeldrain_api_url(raw: &str) -> Option<String> {
     Some(format!("https://{}/api/file/{}?download", host, id))
 }
 
+fn host_matches_brand(host: &str, brand: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") || host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    host.rsplit('.').nth(1) == Some(brand)
+}
+
+fn validate_public_https_page(raw: &str) -> Result<(), FourKHdHubError> {
+    let url = Url::parse(raw).map_err(|_| FourKHdHubError::InvalidUrl(raw.into()))?;
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if url.scheme() != "https"
+        || host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.parse::<IpAddr>().is_ok_and(|ip| !is_public_ip(ip))
+    {
+        return Err(FourKHdHubError::InvalidUrl(raw.into()));
+    }
+    Ok(())
+}
+
 fn validate_resolver_url(raw: &str) -> Result<(), FourKHdHubError> {
     let url = Url::parse(raw).map_err(|_| FourKHdHubError::InvalidUrl(raw.into()))?;
     let host = url.host_str().unwrap_or_default();
-    if url.scheme() != "https" || !host.contains("hubcloud.") || !url.path().starts_with("/drive/")
+    if url.scheme() != "https"
+        || !host_matches_brand(host, "hubcloud")
+        || !url.path().starts_with("/drive/")
     {
         return Err(FourKHdHubError::InvalidUrl(raw.into()));
     }
@@ -307,7 +327,10 @@ fn validate_resolver_url(raw: &str) -> Result<(), FourKHdHubError> {
 fn validate_hubdrive_url(raw: &str) -> Result<(), FourKHdHubError> {
     let url = Url::parse(raw).map_err(|_| FourKHdHubError::InvalidUrl(raw.into()))?;
     let host = url.host_str().unwrap_or_default();
-    if url.scheme() != "https" || !host.contains("hubdrive.") || !url.path().starts_with("/file/") {
+    if url.scheme() != "https"
+        || !host_matches_brand(host, "hubdrive")
+        || !url.path().starts_with("/file/")
+    {
         return Err(FourKHdHubError::InvalidUrl(raw.into()));
     }
     Ok(())
@@ -319,7 +342,11 @@ pub fn validate_playback_url(raw: &str) -> Result<String, FourKHdHubError> {
     if url.scheme() != "https" || url.host_str().is_none() {
         return Err(FourKHdHubError::InvalidUrl(raw.into()));
     }
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let path = url.path().to_ascii_lowercase();
     if host == "localhost"
         || host.ends_with(".local")
@@ -390,10 +417,14 @@ fn is_public_ip(address: IpAddr) -> bool {
                 || address.is_unspecified())
         }
         IpAddr::V6(address) => {
+            if let Some(v4) = address.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
             !(address.is_loopback()
                 || address.is_unspecified()
                 || address.is_unique_local()
-                || address.is_unicast_link_local())
+                || address.is_unicast_link_local()
+                || address.is_multicast())
         }
     }
 }
@@ -440,8 +471,8 @@ pub fn score(url: &str, label: &str, intent: ResolutionIntent) -> u8 {
                 || value.contains("r2.cloudflarestorage.com")
                 || value.contains("fsl server")
                 || value.contains("r2.dev")
-                || value.contains("workers.dev")
                 || value.contains("watch online")
+                || value.contains("workers.dev")
             {
                 0
             } else if value.contains("storage.googleapis.com")
@@ -576,5 +607,19 @@ mod tests {
             extract_greenmotors_payload(snippet).as_deref(),
             Some("TEST_PAYLOAD_ABC123")
         );
+    }
+
+    #[test]
+    fn rejects_lookalike_mirror_domains() {
+        assert!(validate_resolver_url("https://hubcloud.ist/drive/abc").is_ok());
+        assert!(validate_resolver_url("https://cdn.hubcloud.fans/drive/abc").is_ok());
+        assert!(validate_resolver_url("https://hubcloud.evil.com/drive/abc").is_err());
+        assert!(validate_resolver_url("https://127.0.0.1.hubcloud.nip.io/drive/abc").is_err());
+
+        assert!(validate_hubdrive_url("https://hubdrive.space/file/123").is_ok());
+        assert!(validate_hubdrive_url("https://hubdrive.evil.com/file/123").is_err());
+
+        assert!(validate_greenmotors_url("https://greenmotors.net/v/1").is_ok());
+        assert!(validate_greenmotors_url("https://greenmotors.evil.com/v/1").is_err());
     }
 }

@@ -38,73 +38,9 @@ code and how data flows through it.
                                  └────────────────┘└─────────────┘└─────────────────┘
 ```
 
-## Subsystem Breakdown & Module Tree
+## Module Layout
 
-```text
-src/
-├── main.rs                        # Application entrypoint & CLI dispatcher
-├── lib.rs                         # Crate root and module declarations
-│
-├── Core Engine & Networking
-│   ├── models.rs                  # Domain entities (CatalogItem, MediaDetails, Release)
-│   ├── service.rs                 # Central multi-provider facade & aggregation engine
-│   ├── net.rs                     # Hickory DNS fallback resolver & HTTP client builders
-│   ├── logging.rs                 # Rotating file logger with path/URL privacy sanitization
-│   └── proxy.rs                   # Detached loopback HTTP proxy & DASH manifest rewriter
-│
-├── Storage & Persistence
-│   ├── cache.rs                   # Binary MessagePack cache (MBC1 header) with atomic writes
-│   ├── config.rs                  # User configuration schema & atomic persistence (config.json)
-│   ├── favorites.rs               # Bookmark storage & deduplication (favorites.json)
-│   ├── history.rs                 # Watch progress, latched resume, & state reconciliation
-│   └── download.rs                # Chunked multi-segment downloader with HTTP range resume
-│
-├── Media Providers (`src/providers/`)
-│   ├── models.rs                  # Provider traits (Provider, ReleaseProvider) & capabilities
-│   ├── moviebox/                  # CloudFront signed requests, token generation, & scraper
-│   ├── fourkhdhub/                # 4K releases, HTML parser, & HubCloud mirror resolver
-│   ├── dramachi/                  # Asian dramas and series scraper
-│   ├── bdix/                      # BDIX optical intranet scrapers (CircleFTP, DhakaFlix)
-│   │   └── common.rs              # Centralized codec, resolution, & language heuristics
-│   ├── addons/                    # Community Stremio HTTP addon manifest & stream aggregator
-│   └── tv/                        # IPTV M3U playlist parser & stream normalizer
-│
-├── Player & Process Supervisor
-│   ├── player.rs                  # Player detection (mpv, IINA, VLC, Android) & command builder
-│   └── player/tracker.rs          # Embedded Lua tracker script (moviebox_tracker.lua)
-│
-├── Self-Updater (`src/updater/`)
-│   ├── check.rs                   # GitHub release API version checker
-│   ├── download.rs                # Streaming release archive downloader
-│   ├── verify.rs                  # Cryptographic SHA-256 checksum validator
-│   ├── extract.rs                 # Tar.gz and Zip extractor with path traversal guard
-│   └── apply.rs                   # Atomic binary replacement, path resolution, & restart helper
-│
-└── Presentation & TUI (`src/tui/`)
-    ├── action.rs                  # Unified Action enum message bus
-    ├── event.rs                   # Crossterm terminal input event listener & tick driver
-    ├── state.rs                   # Centralized AppState & LRU memory caches
-    ├── commands.rs                # Slash command registry (/settings, /browse, /exit)
-    ├── terminal.rs                # Terminal capability & graphics protocol detection
-    ├── theme.rs                   # Theme registry (Catppuccin, TokyoNight, Nord, etc.)
-    ├── text.rs                    # Grapheme-safe input buffer & Unicode measurement
-    ├── overlay.rs                 # Toasts, modals, confirmation dialogues, & picker frames
-    ├── screens/                   # Declarative renderers (home.rs, details.rs, help.rs)
-    ├── widgets/                   # Modular widgets (badge, input, modal, poster, settings)
-    └── app/                       # State machine action handlers & event loop
-        ├── run.rs                 # Main event loop (App::run) & frame drawing
-        ├── keyboard.rs            # Keyboard shortcuts & vim navigation router
-        ├── mouse.rs               # Mouse click hit-testing & drag coordinates
-        ├── navigation.rs          # Grid steps, pagination, & screen transitions
-        ├── requests.rs            # Async metadata & stream request dispatchers
-        ├── playback.rs            # Player process launching & crash supervision
-        ├── download.rs            # Download queue manager & progress bar updates
-        ├── search.rs              # Search input handler & poster prefetching
-        ├── favorites.rs           # Favorite bookmarks handler
-        ├── tv.rs                  # IPTV channel manager & playlist actions
-        ├── addons.rs              # Stremio addon manager actions
-        └── system.rs              # Terminal resize, theme switching, & self-update UI
-```
+See [Module Breakdown](modules.md) for the full `src/` file-by-file map.
 
 ## The event loop
 
@@ -152,16 +88,4 @@ interval, forwarding them into the action channel (capacity 128).
    `DETACHED_PROCESS`) with null stdin/stdout and file-backed stderr logging; a
    blocking task waits and reports crashes while the TUI remains open.
 
-## Configuration and persistence
-
-- `config.json`: settings (mode persistence, mode toggles, theme, provider, auto-update, `default_player`, download directory, BDIX) in the config dir.
-- `addons_config.json`: installed HTTP community addons in the config dir.
-- `tv_config.json`: user M3U playlist sources (URLs or file paths) in the config dir.
-- `history.json`: watch history in the system data dir.
-- `favorites.json`: starred titles in the system data dir, independent of `history.json`.
-- `playback/`: temporary playback states for session crash/kill reconciliation in the system data dir.
-- `scripts/`: bundled player scripts (`moviebox_tracker.lua`) in the system data dir.
-- Cache lives under the system cache dir, keyed per provider.
-- Logs live under the system data dir with rotation.
-
-See `config.md` and `logging.md` for exact locations and formats.
+See [Configuration](config.md), [Caching Strategy](cache.md), and [Debugging & Logging](debugging.md) for file locations, formats, and log rotation.

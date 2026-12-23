@@ -16,6 +16,7 @@ const WATCHDOG_IDLE_SECS: u64 = 600;
 const DASH_RANGE_CHUNK_BYTES: usize = 95 * 1024;
 const MAX_CACHED_SEGMENTS: usize = 24;
 const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FULL_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
 const PREFETCH_LOOKAHEAD: u32 = 3;
 
 type CachedSegment = (String, String, Arc<[u8]>);
@@ -80,6 +81,7 @@ impl Drop for InFlightGuard {
 #[derive(Clone)]
 struct ProxyContext {
     proxy_port: u16,
+    token: String,
     client: reqwest::Client,
     auth_headers: Arc<Vec<(String, String)>>,
     target_host: Option<String>,
@@ -87,7 +89,20 @@ struct ProxyContext {
     max_height: Option<u64>,
     segment_cache: Arc<SegmentCache>,
     manifest_cache: Arc<Mutex<Option<CachedManifest>>>,
+    extra_hosts: Arc<Mutex<Vec<String>>>,
+    /// The target was chosen by the user, so its host may be a private address.
+    trusted_target: bool,
 }
+
+impl ProxyContext {
+    fn is_safe_target(&self, url: &str) -> bool {
+        is_safe_proxy_url(url)
+            || (self.trusted_target
+                && self.target_host.is_some()
+                && extract_host_authority(url) == self.target_host)
+    }
+}
+
 struct ConnectionGuard {
     conns: Arc<AtomicUsize>,
     activity: Arc<Mutex<Instant>>,
@@ -113,19 +128,14 @@ pub fn spawn_sidecar(
         .or_else(|| std::env::args().next().map(PathBuf::from))
         .ok_or_else(|| "unable to locate current executable".to_string())?;
 
-    let headers_json = serde_json::to_string(headers).unwrap_or_else(|_| "[]".to_string());
+    let token = relay_token();
+    let headers_json = serde_json::json!({"token": token, "headers": headers}).to_string();
     let sub_arg = subtitle_url.unwrap_or("");
     let height_arg = max_height.map(|h| h.to_string()).unwrap_or_default();
 
     let mut cmd = Command::new(exe);
-    cmd.args([
-        "--proxy-for-vlc",
-        target_url,
-        &headers_json,
-        sub_arg,
-        &height_arg,
-    ]);
-    cmd.stdin(Stdio::null());
+    cmd.args(["--proxy-for-vlc", target_url, sub_arg, &height_arg]);
+    cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::null());
     crate::player::configure_detached_process(&mut cmd);
@@ -133,6 +143,20 @@ pub fn spawn_sidecar(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn proxy sidecar: {e}"))?;
+
+    {
+        use std::io::Write as _;
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("failed to capture sidecar stdin".to_string());
+        };
+        if stdin.write_all(headers_json.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("failed to send headers to proxy sidecar".to_string());
+        }
+    }
 
     let stdout = child
         .stdout
@@ -165,7 +189,10 @@ pub fn spawn_sidecar(
 
     let proxy_path = relay_path(target_url);
 
-    Ok((format!("http://127.0.0.1:{port}{proxy_path}"), child))
+    Ok((
+        format!("http://127.0.0.1:{port}/{token}{proxy_path}"),
+        child,
+    ))
 }
 
 /// Path under which StreamRelay serves `target_url` (`/https/<host>/<path>` or
@@ -182,11 +209,43 @@ pub fn relay_path(target_url: &str) -> String {
 
 pub async fn run_sidecar(
     target_url: String,
-    headers: Vec<(String, String)>,
     subtitle_url: Option<String>,
     max_height: Option<u64>,
 ) {
-    let client = relay_client();
+    if !target_url.contains("://") {
+        log::error!("proxy sidecar requires a target URL, got: {target_url}");
+        return;
+    }
+    let headers_line = tokio::task::spawn_blocking(|| {
+        use std::io::BufRead as _;
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        line
+    })
+    .await
+    .unwrap_or_default();
+    let (token, headers): (String, Vec<(String, String)>) =
+        match serde_json::from_str::<serde_json::Value>(headers_line.trim()) {
+            Ok(serde_json::Value::Object(map)) => {
+                let token = map
+                    .get("token")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let headers = map
+                    .get("headers")
+                    .map(|v| serde_json::from_value(v.clone()).unwrap_or_default())
+                    .unwrap_or_default();
+                (token, headers)
+            }
+            _ => (String::new(), Vec::new()),
+        };
+    if token.is_empty() {
+        log::error!("proxy sidecar received no token on stdin; exiting");
+        return;
+    }
+
+    let client = relay_client(None);
 
     let listener = match TcpListener::bind("127.0.0.1:0").await {
         Ok(l) => l,
@@ -220,7 +279,18 @@ pub async fn run_sidecar(
         }
     });
 
-    let ctx = relay_context(port, client, &target_url, headers, subtitle_url, max_height);
+    let ctx = relay_context(
+        RelayEndpoint {
+            port,
+            token,
+            trusted_target: false,
+        },
+        client,
+        &target_url,
+        headers,
+        subtitle_url,
+        max_height,
+    );
     serve_relay(listener, ctx, target_url, activity, None).await;
 }
 
@@ -231,8 +301,14 @@ pub async fn run_sidecar(
 /// [`spawn_sidecar`]. It serves exactly the same routes with the same host allow-list,
 /// header scoping, DASH manifest rewriting and chunked segment fetching, but it never exits
 /// the process: it stops when [`StreamRelay::shutdown`] is called or the handle is dropped.
+///
+/// Like the sidecar, every route starts with a random per-relay token, so other apps on the
+/// device cannot use the port. `target_url` itself is what the user chose to play, so it may
+/// be on the local network (a home server or an ISP's BDIX host); hosts that a manifest or a
+/// redirect names may not.
 pub struct StreamRelay {
     port: u16,
+    token: String,
     shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -248,9 +324,14 @@ impl StreamRelay {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let token = relay_token();
         let ctx = relay_context(
-            port,
-            relay_client(),
+            RelayEndpoint {
+                port,
+                token: token.clone(),
+                trusted_target: true,
+            },
+            relay_client(extract_host_authority(target_url)),
             target_url,
             headers,
             subtitle_url,
@@ -263,7 +344,11 @@ impl StreamRelay {
             RelayActivity::default(),
             Some(shutdown_rx),
         ));
-        Ok(Self { port, shutdown })
+        Ok(Self {
+            port,
+            token,
+            shutdown,
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -272,7 +357,12 @@ impl StreamRelay {
 
     /// Loopback URL a player should open instead of `target_url`.
     pub fn local_url(&self, target_url: &str) -> String {
-        format!("http://127.0.0.1:{}{}", self.port, relay_path(target_url))
+        format!(
+            "http://127.0.0.1:{}/{}{}",
+            self.port,
+            self.token,
+            relay_path(target_url)
+        )
     }
 
     /// Stops accepting connections and closes open ones. Idempotent.
@@ -302,17 +392,49 @@ impl Default for RelayActivity {
     }
 }
 
-fn relay_client() -> reqwest::Client {
-    crate::net::http_client_builder_base()
-        .http1_only()
-        .pool_max_idle_per_host(16)
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .unwrap_or_default()
+fn relay_token() -> String {
+    use rand::RngExt;
+    format!("{:032x}", rand::rng().random::<u128>())
+}
+
+/// HTTP client of a relay. Redirects never lead from HTTPS to HTTP nor to a private address,
+/// except back to `trusted_host`.
+fn relay_client(trusted_host: Option<String>) -> reqwest::Client {
+    crate::net::build_http_client(|| {
+        let trusted_host = trusted_host.clone();
+        crate::net::http_client_builder_base()
+            .http1_only()
+            .pool_max_idle_per_host(16)
+            .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                let url = attempt.url().as_str();
+                let trusted = trusted_host.is_some() && extract_host_authority(url) == trusted_host;
+                if attempt.previous().len() >= 10 {
+                    attempt.error("too many redirects")
+                } else if (attempt.url().scheme() == "http"
+                    && attempt
+                        .previous()
+                        .last()
+                        .is_some_and(|u| u.scheme() == "https"))
+                    || !(trusted || is_safe_proxy_url(url))
+                {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
+    })
+}
+
+/// Where a relay listens and what its clients may ask for.
+struct RelayEndpoint {
+    port: u16,
+    token: String,
+    trusted_target: bool,
 }
 
 fn relay_context(
-    port: u16,
+    endpoint: RelayEndpoint,
     client: reqwest::Client,
     target_url: &str,
     headers: Vec<(String, String)>,
@@ -320,7 +442,8 @@ fn relay_context(
     max_height: Option<u64>,
 ) -> ProxyContext {
     ProxyContext {
-        proxy_port: port,
+        proxy_port: endpoint.port,
+        token: endpoint.token,
         client,
         auth_headers: Arc::new(headers),
         target_host: extract_host_authority(target_url),
@@ -328,6 +451,8 @@ fn relay_context(
         max_height,
         segment_cache: Arc::new(SegmentCache::default()),
         manifest_cache: Arc::new(Mutex::new(None)),
+        extra_hosts: Arc::new(Mutex::new(Vec::new())),
+        trusted_target: endpoint.trusted_target,
     }
 }
 
@@ -396,6 +521,51 @@ async fn serve_relay(
     }
 }
 
+pub(crate) fn is_safe_proxy_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host() else {
+        return false;
+    };
+    if crate::config::is_test_environment() {
+        return true;
+    }
+    !is_forbidden_proxy_host(&host)
+}
+
+fn is_forbidden_proxy_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(domain) => {
+            let lower = domain.to_ascii_lowercase();
+            lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+        }
+        url::Host::Ipv4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+        }
+        url::Host::Ipv6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+                })
+        }
+    }
+}
+
 pub(crate) fn extract_host_authority(url: &str) -> Option<String> {
     let after_scheme = url
         .strip_prefix("https://")
@@ -410,6 +580,28 @@ pub(crate) fn extract_host_authority(url: &str) -> Option<String> {
 
 pub(crate) fn should_forward_header(forward_all: bool, name: &str) -> bool {
     forward_all || name.eq_ignore_ascii_case("user-agent") || name.eq_ignore_ascii_case("referer")
+}
+
+async fn read_line_capped(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut limited = tokio::io::AsyncReadExt::take(&mut *reader, MAX_LINE_BYTES as u64 + 2);
+    let n = limited.read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_LINE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request line too large",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn is_too_large(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::InvalidData
 }
 
 async fn handle_connection(
@@ -427,41 +619,69 @@ async fn handle_connection(
     let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, writer);
 
     loop {
-        let mut request_line = String::new();
-        let n = buf_reader.read_line(&mut request_line).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        if request_line.len() > MAX_LINE_BYTES {
-            writer
-                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await?;
-            writer.flush().await?;
-            return Ok(());
-        }
+        let request_line = match read_line_capped(&mut buf_reader).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return Ok(()),
+            Err(e) if is_too_large(&e) => {
+                writer
+                    .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await?;
+                writer.flush().await?;
+                return Ok(());
+            }
+            Err(e) => return Err(Box::new(e)),
+        };
 
         let mut parts = request_line.split_whitespace();
         let method = parts.next().unwrap_or("GET");
-        let path_and_query = parts.next().unwrap_or("/");
+        let path_and_query_raw = parts.next().unwrap_or("/");
+        let path_and_query_owned;
+        let path_and_query: &str = if ctx.token.is_empty() {
+            path_and_query_raw
+        } else {
+            let expected = format!("/{}/", ctx.token);
+            match path_and_query_raw.strip_prefix(expected.as_str()) {
+                Some(rest) => {
+                    path_and_query_owned = format!("/{rest}");
+                    &path_and_query_owned
+                }
+                None => {
+                    let response =
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    writer.write_all(response.as_bytes()).await?;
+                    writer.flush().await?;
+                    return Ok(());
+                }
+            }
+        };
 
         let mut range_header = None;
         let mut client_close = false;
         let mut header_count = 0usize;
         loop {
-            let mut header_line = String::new();
-            if buf_reader.read_line(&mut header_line).await? == 0 {
-                break;
-            }
+            let header_line = match read_line_capped(&mut buf_reader).await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(e) if is_too_large(&e) => {
+                    writer
+                        .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await?;
+                    writer.flush().await?;
+                    return Ok(());
+                }
+                Err(e) => return Err(Box::new(e)),
+            };
             let trimmed = header_line.trim();
             if trimmed.is_empty() {
                 break;
             }
-            if header_line.len() > MAX_LINE_BYTES {
-                break;
-            }
             header_count += 1;
             if header_count > MAX_HEADERS {
-                break;
+                writer
+                    .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await?;
+                writer.flush().await?;
+                return Ok(());
             }
             if let Some((name, val)) = trimmed.split_once(':') {
                 if name.trim().eq_ignore_ascii_case("range") {
@@ -486,12 +706,18 @@ async fn handle_connection(
         };
         let extracted_host = extract_host_authority(&target_url);
         let sub_host = subtitle_url.and_then(extract_host_authority);
-        let is_allowed = match (target_host, extracted_host.as_deref()) {
-            (Some(allowed), Some(extracted)) => {
-                extracted == allowed || (sub_host.is_some() && extracted_host == sub_host)
-            }
-            _ => false,
-        };
+        let extra_hosts_snapshot: Vec<String> = ctx
+            .extra_hosts
+            .lock()
+            .map(|hosts| hosts.clone())
+            .unwrap_or_default();
+        let is_allowed = ctx.is_safe_target(&target_url)
+            && proxy_host_allowed(
+                extracted_host.as_deref(),
+                target_host,
+                sub_host.as_deref(),
+                &extra_hosts_snapshot,
+            );
         if !is_allowed {
             let response =
                 "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -574,7 +800,7 @@ async fn handle_connection(
                         (seg_status, String::new(), seg_bytes.as_ref())
                     };
                     let response_hdr = format!(
-                        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{content_range_hdr}Accept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: {conn_hdr}\r\n\r\n",
+                        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{content_range_hdr}Accept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n",
                         out_status.as_u16(),
                         out_status.canonical_reason().unwrap_or("OK"),
                         body_slice.len()
@@ -662,15 +888,27 @@ async fn handle_connection(
                 return Ok(());
             }
             let manifest_str = String::from_utf8_lossy(&manifest_bytes);
-            let rewritten = rewrite_dash_manifest(
+            let mpd_scheme = if target_url.starts_with("https://") {
+                Some("https")
+            } else if target_url.starts_with("http://") {
+                Some("http")
+            } else {
+                None
+            };
+            let (rewritten, foreign_authorities) = rewrite_dash_manifest(
                 &manifest_str,
                 proxy_port,
+                &ctx.token,
                 target_host,
+                mpd_scheme,
                 subtitle_url,
                 max_height,
             );
+            register_extra_hosts(ctx, &foreign_authorities);
             let rewritten_bytes = rewritten.as_bytes();
-            if let Ok(mut lock) = ctx.manifest_cache.lock() {
+            if !is_dynamic_mpd(&manifest_bytes)
+                && let Ok(mut lock) = ctx.manifest_cache.lock()
+            {
                 *lock = Some((target_url.clone(), Arc::from(rewritten_bytes)));
             }
 
@@ -714,7 +952,10 @@ async fn handle_connection(
                 }
                 Ok(Some(Err(e))) => return Err(Box::new(e)),
                 Ok(None) => break,
-                Err(_elapsed) => break,
+                Err(_elapsed) => {
+                    writer.flush().await?;
+                    return Ok(());
+                }
             }
         }
         writer.flush().await?;
@@ -737,6 +978,24 @@ fn is_m4s_segment(url: &str) -> bool {
 }
 
 async fn warmup_dash_sidecar(ctx: &ProxyContext, mpd_url: &str) {
+    if !ctx.is_safe_target(mpd_url) {
+        log::warn!(
+            "warmup blocked unsafe manifest URL: {}",
+            crate::logging::sanitize_url(mpd_url)
+        );
+        return;
+    }
+    if let (Some(allowed), Some(actual)) = (
+        ctx.target_host.as_deref(),
+        extract_host_authority(mpd_url).as_deref(),
+    ) && allowed != actual
+    {
+        log::warn!(
+            "warmup blocked manifest URL off target host: {}",
+            crate::logging::sanitize_url(mpd_url)
+        );
+        return;
+    }
     let mut req = ctx.client.get(mpd_url);
     for (name, val) in ctx.auth_headers.iter() {
         req = req.header(name.as_str(), val.as_str());
@@ -754,14 +1013,26 @@ async fn warmup_dash_sidecar(ctx: &ProxyContext, mpd_url: &str) {
         return;
     }
     let manifest_str = String::from_utf8_lossy(&manifest_bytes);
-    let rewritten = rewrite_dash_manifest(
+    let mpd_scheme = if mpd_url.starts_with("https://") {
+        Some("https")
+    } else if mpd_url.starts_with("http://") {
+        Some("http")
+    } else {
+        None
+    };
+    let (rewritten, foreign_authorities) = rewrite_dash_manifest(
         &manifest_str,
         ctx.proxy_port,
+        &ctx.token,
         ctx.target_host.as_deref(),
+        mpd_scheme,
         ctx.subtitle_url.as_deref(),
         ctx.max_height,
     );
-    if let Ok(mut lock) = ctx.manifest_cache.lock() {
+    register_extra_hosts(ctx, &foreign_authorities);
+    if !is_dynamic_mpd(&manifest_bytes)
+        && let Ok(mut lock) = ctx.manifest_cache.lock()
+    {
         *lock = Some((mpd_url.to_string(), Arc::from(rewritten.as_bytes())));
     }
     let Some((base_dir, _)) = mpd_url.rsplit_once('/') else {
@@ -781,7 +1052,14 @@ async fn warmup_dash_sidecar(ctx: &ProxyContext, mpd_url: &str) {
         "chunk-stream3-00001.m4s".to_string(),
     ] {
         let seg_url = format!("{base_dir}/{rel}");
-        if !ctx.segment_cache.contains_or_in_flight(&seg_url) {
+        let seg_host_ok = match (
+            ctx.target_host.as_deref(),
+            extract_host_authority(&seg_url).as_deref(),
+        ) {
+            (Some(allowed), Some(actual)) => allowed == actual,
+            _ => true,
+        };
+        if seg_host_ok && !ctx.segment_cache.contains_or_in_flight(&seg_url) {
             let cache_clone = Arc::clone(&ctx.segment_cache);
             let client_clone = ctx.client.clone();
             let headers_clone = Arc::clone(&ctx.auth_headers);
@@ -839,7 +1117,7 @@ fn next_dash_segment_urls(url: &str, count: u32) -> Vec<String> {
     };
     let mut out: Vec<String> = (1..=u64::from(count))
         .map(|step| {
-            let next_num = num + step;
+            let next_num = num.saturating_add(step);
             format!("{prefix}{next_num:0digit_count$}.m4s{query_suffix}")
         })
         .collect();
@@ -849,7 +1127,7 @@ fn next_dash_segment_urls(url: &str, count: u32) -> Vec<String> {
             out.push(format!(
                 "{dir_prefix}chunk-stream3-{num:0digit_count$}.m4s{query_suffix}"
             ));
-            let next_num = num + 1;
+            let next_num = num.saturating_add(1);
             out.push(format!(
                 "{dir_prefix}chunk-stream3-{next_num:0digit_count$}.m4s{query_suffix}"
             ));
@@ -862,6 +1140,16 @@ fn next_dash_segment_urls(url: &str, count: u32) -> Vec<String> {
 fn parse_content_range_total(header_val: &str) -> Option<usize> {
     let (_, total_str) = header_val.trim().split_once('/')?;
     total_str.trim().parse::<usize>().ok()
+}
+
+fn parse_content_range_start_end(header_val: &str) -> Option<(usize, usize)> {
+    let spec = header_val.trim().strip_prefix("bytes ")?;
+    let (range, _) = spec.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.trim().parse::<usize>().ok()?,
+        end.trim().parse::<usize>().ok()?,
+    ))
 }
 
 fn parse_byte_range_request(header_val: &str, total: usize) -> Option<(usize, usize)> {
@@ -886,13 +1174,16 @@ fn parse_byte_range_request(header_val: &str, total: usize) -> Option<(usize, us
     }
 }
 
+type SegmentResult =
+    Result<(reqwest::StatusCode, String, Arc<[u8]>), Box<dyn std::error::Error + Send + Sync>>;
+
 async fn fetch_or_get_segment(
     cache: &Arc<SegmentCache>,
     client: &reqwest::Client,
     url: &str,
     auth_headers: &[(String, String)],
     forward_all_headers: bool,
-) -> Result<(reqwest::StatusCode, String, Arc<[u8]>), reqwest::Error> {
+) -> SegmentResult {
     if let Some((ct, data)) = cache.get(url) {
         return Ok((reqwest::StatusCode::OK, ct, data));
     }
@@ -936,23 +1227,75 @@ async fn fetch_or_get_segment(
     Ok((status, content_type, data))
 }
 
-async fn fetch_m4s_chunked(
+fn build_segment_request(
     client: &reqwest::Client,
     url: &str,
+    range: Option<String>,
     auth_headers: &[(String, String)],
     forward_all_headers: bool,
-) -> Result<(reqwest::StatusCode, String, Arc<[u8]>), reqwest::Error> {
-    let first_end = DASH_RANGE_CHUNK_BYTES - 1;
-    let mut req = client
-        .get(url)
-        .header("Range", format!("bytes=0-{first_end}"));
+) -> reqwest::RequestBuilder {
+    let mut req = client.get(url);
+    if let Some(range) = range {
+        req = req.header("Range", range);
+    }
     for (name, val) in auth_headers {
         if should_forward_header(forward_all_headers, name) {
             req = req.header(name.as_str(), val.as_str());
         }
     }
+    req
+}
 
-    let res = req.send().await?;
+async fn fetch_segment_full(
+    client: &reqwest::Client,
+    url: &str,
+    auth_headers: &[(String, String)],
+    forward_all_headers: bool,
+) -> SegmentResult {
+    let res = build_segment_request(client, url, None, auth_headers, forward_all_headers)
+        .send()
+        .await?;
+    let status = res.status();
+    let content_type = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    if !status.is_success() {
+        let body = crate::net::read_capped(res, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        return Ok((status, content_type, Arc::from(body.as_slice())));
+    }
+    let body = crate::net::read_capped(res, MAX_FULL_SEGMENT_BYTES)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })?;
+    Ok((
+        reqwest::StatusCode::OK,
+        content_type,
+        Arc::from(body.as_slice()),
+    ))
+}
+
+async fn fetch_m4s_chunked(
+    client: &reqwest::Client,
+    url: &str,
+    auth_headers: &[(String, String)],
+    forward_all_headers: bool,
+) -> SegmentResult {
+    let first_end = DASH_RANGE_CHUNK_BYTES - 1;
+    let res = build_segment_request(
+        client,
+        url,
+        Some(format!("bytes=0-{first_end}")),
+        auth_headers,
+        forward_all_headers,
+    )
+    .send()
+    .await?;
     let status = res.status();
     let content_type = res
         .headers()
@@ -962,33 +1305,48 @@ async fn fetch_m4s_chunked(
         .to_string();
 
     if !status.is_success() {
-        let body = res.bytes().await.unwrap_or_default();
-        return Ok((status, content_type, Arc::from(body.as_ref())));
+        let body = crate::net::read_capped(res, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        return Ok((status, content_type, Arc::from(body.as_slice())));
     }
 
     if status == reqwest::StatusCode::OK {
-        let body = res.bytes().await?;
+        let body = crate::net::read_capped(res, MAX_FULL_SEGMENT_BYTES)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
         return Ok((
             reqwest::StatusCode::OK,
             content_type,
-            Arc::from(body.as_ref()),
+            Arc::from(body.as_slice()),
         ));
     }
 
-    let total_opt = res
+    let content_range = res
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_range_total);
-    let first_chunk = res.bytes().await?;
-
-    let Some(total) = total_opt.filter(|&t| t > first_chunk.len() && t <= MAX_SEGMENT_BYTES) else {
-        return Ok((
-            reqwest::StatusCode::OK,
-            content_type,
-            Arc::from(first_chunk.as_ref()),
-        ));
+        .map(str::to_string);
+    let total_opt = content_range.as_deref().and_then(parse_content_range_total);
+    let Some(total) = total_opt.filter(|&t| t <= MAX_SEGMENT_BYTES) else {
+        return fetch_segment_full(client, url, auth_headers, forward_all_headers).await;
     };
+
+    let expected_first = (first_end + 1).min(total);
+    if let Some((rs, re)) = content_range
+        .as_deref()
+        .and_then(parse_content_range_start_end)
+        && (rs != 0 || re + 1 != expected_first)
+    {
+        return fetch_segment_full(client, url, auth_headers, forward_all_headers).await;
+    }
+
+    let first_chunk = res.bytes().await?;
+    if first_chunk.len() != expected_first {
+        return fetch_segment_full(client, url, auth_headers, forward_all_headers).await;
+    }
 
     let mut ranges = Vec::new();
     let mut pos = first_chunk.len();
@@ -1002,25 +1360,87 @@ async fn fetch_m4s_chunked(
     assembled.extend_from_slice(&first_chunk);
     for batch in ranges.chunks(16) {
         let chunk_futs = batch.iter().copied().map(|(start, end)| async move {
-            let mut sub_req = client
-                .get(url)
-                .header("Range", format!("bytes={start}-{end}"));
-            for (name, val) in auth_headers {
-                if should_forward_header(forward_all_headers, name) {
-                    sub_req = sub_req.header(name.as_str(), val.as_str());
-                }
+            let sub_res = build_segment_request(
+                client,
+                url,
+                Some(format!("bytes={start}-{end}")),
+                auth_headers,
+                forward_all_headers,
+            )
+            .send()
+            .await
+            .ok()?;
+            if !sub_res.status().is_success() {
+                return None;
             }
-            let sub_res = sub_req.send().await?.error_for_status()?;
-            sub_res.bytes().await
+            if let Some((rs, re)) = sub_res
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_start_end)
+                && (rs != start || re != end)
+            {
+                return None;
+            }
+            let bytes = sub_res.bytes().await.ok()?;
+            if bytes.len() != end - start + 1 {
+                return None;
+            }
+            Some(bytes)
         });
-        let batch_chunks = futures::future::try_join_all(chunk_futs).await?;
-        for chunk in batch_chunks {
+        let batch_chunks = futures::future::join_all(chunk_futs).await;
+        if batch_chunks.iter().any(Option::is_none) {
+            return fetch_segment_full(client, url, auth_headers, forward_all_headers).await;
+        }
+        for chunk in batch_chunks.into_iter().flatten() {
             assembled.extend_from_slice(&chunk);
         }
     }
 
+    if assembled.len() != total {
+        return fetch_segment_full(client, url, auth_headers, forward_all_headers).await;
+    }
+
     Ok((reqwest::StatusCode::OK, content_type, Arc::from(assembled)))
 }
+fn proxy_host_allowed(
+    extracted_host: Option<&str>,
+    target_host: Option<&str>,
+    sub_host: Option<&str>,
+    extra_hosts: &[String],
+) -> bool {
+    match extracted_host {
+        None => false,
+        Some(extracted) => {
+            extra_hosts.iter().any(|h| h == extracted)
+                || match target_host {
+                    Some(allowed) => {
+                        extracted == allowed || (sub_host.is_some() && Some(extracted) == sub_host)
+                    }
+                    None => false,
+                }
+        }
+    }
+}
+
+fn register_extra_hosts(ctx: &ProxyContext, authorities: &[String]) {
+    if authorities.is_empty() {
+        return;
+    }
+    if let Ok(mut lock) = ctx.extra_hosts.lock() {
+        for authority in authorities {
+            if !lock.iter().any(|a| a == authority) {
+                lock.push(authority.clone());
+            }
+        }
+    }
+}
+
+fn is_dynamic_mpd(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.contains("type=\"dynamic\"") || text.contains("type='dynamic'")
+}
+
 fn format_proxy_response_headers(
     headers: &reqwest::header::HeaderMap,
     target_url: &str,
@@ -1054,7 +1474,6 @@ fn format_proxy_response_headers(
         }
     }
 
-    out.extend_from_slice(b"Access-Control-Allow-Origin: *\r\n");
     if is_srt {
         out.extend_from_slice(b"Content-Type: application/x-subrip\r\n");
     } else if is_vtt {
@@ -1181,12 +1600,14 @@ fn filter_dash_representations(manifest: &str, max_height: u64) -> String {
 fn rewrite_dash_manifest(
     manifest: &str,
     proxy_port: u16,
+    token: &str,
     target_host: Option<&str>,
+    target_scheme: Option<&str>,
     subtitle_url: Option<&str>,
     max_height: Option<u64>,
-) -> String {
+) -> (String, Vec<String>) {
     let Some(host) = target_host else {
-        return manifest.to_string();
+        return (manifest.to_string(), Vec::new());
     };
 
     let filtered_manifest = if let Some(limit) = max_height.filter(|&h| h > 0) {
@@ -1197,45 +1618,210 @@ fn rewrite_dash_manifest(
 
     let https_prefix = format!("https://{host}/");
     let http_prefix = format!("http://{host}/");
+    let mpd_scheme = target_scheme.unwrap_or_else(|| {
+        if filtered_manifest.contains(&https_prefix) {
+            "https"
+        } else {
+            "http"
+        }
+    });
 
-    let proxy_https = format!("http://127.0.0.1:{proxy_port}/https/{host}/");
-    let proxy_http = format!("http://127.0.0.1:{proxy_port}/http/{host}/");
+    let token_prefix = if token.is_empty() {
+        String::new()
+    } else {
+        format!("/{token}")
+    };
+    let proxy_https = format!("http://127.0.0.1:{proxy_port}{token_prefix}/https/{host}/");
+    let proxy_http = format!("http://127.0.0.1:{proxy_port}{token_prefix}/http/{host}/");
 
-    let mut rewritten = filtered_manifest
+    let same_host_rewritten = filtered_manifest
         .replace(&https_prefix, &proxy_https)
         .replace(&http_prefix, &proxy_http);
+    let (mut rewritten, foreign_authorities) = rewrite_foreign_dash_urls(
+        &same_host_rewritten,
+        proxy_port,
+        &token_prefix,
+        mpd_scheme,
+        host,
+    );
 
     if let Some(sub) = subtitle_url {
         if !sub.is_empty() {
             let encoded_sub =
                 percent_encoding::utf8_percent_encode(sub, percent_encoding::NON_ALPHANUMERIC);
-            let sub_proxy_url = format!("http://127.0.0.1:{proxy_port}/sub/{encoded_sub}");
+            let sub_proxy_url =
+                format!("http://127.0.0.1:{proxy_port}{token_prefix}/sub/{encoded_sub}");
             let sub_mime = match crate::service::subtitle_extension_from_url(sub) {
                 "vtt" => "text/vtt",
                 "ass" | "ssa" => "text/x-ssa",
                 _ => "application/x-subrip",
             };
-            let sub_adaptation_set = format!(
-                r#"<AdaptationSet contentType="text" mimeType="{sub_mime}" lang="en">
+            let plain = rewritten.find("</Period>");
+            let namespaced = rewritten.find("</dash:Period>");
+            let closer = match (plain, namespaced) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(idx) = closer {
+                let closing_tag = if rewritten[idx..].starts_with("</dash:Period>") {
+                    "</dash:Period>"
+                } else {
+                    "</Period>"
+                };
+                let sub_adaptation_set = format!(
+                    r#"<AdaptationSet contentType="text" mimeType="{sub_mime}" lang="en">
     <Role schemeIdUri="urn:mpeg:dash:role:2011" value="subtitle"/>
     <Representation id="sub_en" bandwidth="1000">
       <BaseURL>{sub_proxy_url}</BaseURL>
     </Representation>
   </AdaptationSet>
-</Period>"#
-            );
-            if rewritten.contains("</Period>") {
-                rewritten = rewritten.replacen("</Period>", &sub_adaptation_set, 1);
+{closing_tag}"#
+                );
+                rewritten.replace_range(idx..idx + closing_tag.len(), &sub_adaptation_set);
             }
         }
     }
 
-    rewritten
+    (rewritten, foreign_authorities)
+}
+
+fn rewrite_foreign_dash_urls(
+    manifest: &str,
+    proxy_port: u16,
+    token_prefix: &str,
+    mpd_scheme: &str,
+    target_host: &str,
+) -> (String, Vec<String>) {
+    let bytes = manifest.as_bytes();
+    let mut out = String::with_capacity(manifest.len() + 1024);
+    let mut authorities: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let is_url_start = |idx: usize| -> Option<(&str, usize)> {
+        if idx == 0 {
+            return None;
+        }
+        let prev = bytes[idx - 1];
+        if prev == b'"' {
+            if idx < 2 || bytes[idx - 2] != b'=' {
+                return None;
+            }
+            let mut end = idx - 2;
+            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[start - 1], b':' | b'_' | b'-'))
+            {
+                start -= 1;
+            }
+            let attr_name = &manifest[start..end];
+            if attr_name.eq_ignore_ascii_case("schemeIdUri")
+                || attr_name.len() >= 5 && attr_name[..5].eq_ignore_ascii_case("xmlns")
+                || attr_name.len() >= 4 && attr_name[..4].eq_ignore_ascii_case("xsi:")
+            {
+                return None;
+            }
+        } else if prev != b'>' {
+            return None;
+        }
+        let rest = &manifest[idx..];
+        if let Some(r) = rest.strip_prefix("https://") {
+            Some(("https", r.len()))
+        } else if let Some(r) = rest.strip_prefix("http://") {
+            Some(("http", r.len()))
+        } else if rest.starts_with("//") {
+            Some((mpd_scheme, rest.len()))
+        } else if rest.starts_with('/') {
+            Some(("", rest.len()))
+        } else {
+            None
+        }
+    };
+    while i < bytes.len() {
+        match is_url_start(i) {
+            Some((scheme, _)) => {
+                let mut end = i;
+                while end < bytes.len()
+                    && !matches!(
+                        bytes[end],
+                        b'"' | b'<' | b'>' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+                    )
+                {
+                    end += 1;
+                }
+                let token = &manifest[i..end];
+                if scheme.is_empty() {
+                    out.push_str(&format!(
+                        "http://127.0.0.1:{proxy_port}{token_prefix}/{mpd_scheme}/{target_host}{token}"
+                    ));
+                } else {
+                    let after_scheme = token
+                        .strip_prefix("https://")
+                        .or_else(|| token.strip_prefix("http://"))
+                        .unwrap_or_else(|| token.strip_prefix("//").unwrap_or(token));
+                    let (authority, path_and_query) = match after_scheme.find('/') {
+                        Some(slash) => (&after_scheme[..slash], &after_scheme[slash..]),
+                        None => (after_scheme, ""),
+                    };
+                    if authority.eq_ignore_ascii_case(target_host)
+                        || authority == format!("127.0.0.1:{proxy_port}")
+                    {
+                        out.push_str(token);
+                    } else {
+                        if !authorities.iter().any(|a| a == authority) {
+                            authorities.push(authority.to_string());
+                        }
+                        out.push_str(&format!(
+                            "http://127.0.0.1:{proxy_port}{token_prefix}/{scheme}/{authority}{path_and_query}"
+                        ));
+                    }
+                }
+                i = end;
+            }
+            None => {
+                let ch_len = manifest[i..].chars().next().map_or(1, |c| c.len_utf8());
+                out.push_str(&manifest[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+    }
+    (out, authorities)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prop_assert;
+
+    #[test]
+    fn test_parse_content_range_total() {
+        assert_eq!(parse_content_range_total("bytes 0-99/1234"), Some(1234));
+        assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
+        assert_eq!(parse_content_range_total("garbage"), None);
+        assert_eq!(parse_content_range_total("bytes 0-99/"), None);
+    }
+
+    #[test]
+    fn test_parse_byte_range_request() {
+        assert_eq!(parse_byte_range_request("bytes=0-99", 1234), Some((0, 99)));
+        assert_eq!(
+            parse_byte_range_request("bytes=1200-", 1234),
+            Some((1200, 1233))
+        );
+        assert_eq!(
+            parse_byte_range_request("bytes=0-99999", 1234),
+            Some((0, 1233))
+        );
+        assert_eq!(parse_byte_range_request("bytes=1234-2000", 1234), None);
+        assert_eq!(parse_byte_range_request("bytes=500-100", 1234), None);
+        assert_eq!(parse_byte_range_request("bytes=-100", 1234), None);
+        assert_eq!(parse_byte_range_request("items=0-99", 1234), None);
+        assert_eq!(parse_byte_range_request("bytes=0-99", 0), None);
+    }
 
     #[test]
     fn test_extract_target_url() {
@@ -1300,6 +1886,123 @@ mod tests {
         assert!(!is_allowed("https://evil.example.com/steal"));
         assert!(!is_allowed("https://sub.evil.com/fake"));
     }
+    proptest::proptest! {
+        #[test]
+        fn prop_rewrite_removes_target_host_urls(
+            seg in "[A-Za-z0-9._-]{1,40}",
+        ) {
+            let manifest = format!(
+                "<MPD><Period><BaseURL>https://cdn.example.com/dash/{seg}/</BaseURL>                 <SegmentTemplate media=\"https://cdn.example.com/dash/{seg}/$Number$.m4s\"/></Period></MPD>"
+            );
+            let (out, _) = rewrite_dash_manifest(
+                &manifest,
+                8888,
+                "tok",
+                Some("cdn.example.com"),
+                Some("https"),
+                None,
+                None,
+            );
+            prop_assert!(!out.contains("https://cdn.example.com/"), "unrewritten target URL in {out}");
+            prop_assert!(out.contains("127.0.0.1:8888"), "proxy URL missing in {out}");
+            prop_assert!(out.contains("$Number$.m4s\"/>"), "self-closing tag corrupted in {out}");
+        }
+    }
+
+    #[test]
+    fn test_proxy_host_allowed_table() {
+        type AllowCase<'a> = (
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            &'a [&'a str],
+            bool,
+        );
+        let cases: &[AllowCase<'_>] = &[
+            (
+                Some("cdn.example.com"),
+                Some("cdn.example.com"),
+                None,
+                &[],
+                true,
+            ),
+            (
+                Some("cdn.example.com:8443"),
+                Some("cdn.example.com:8443"),
+                None,
+                &[],
+                true,
+            ),
+            (
+                Some("subs.example.com"),
+                Some("cdn.example.com"),
+                Some("subs.example.com"),
+                &[],
+                true,
+            ),
+            (
+                Some("other.example.com"),
+                Some("cdn.example.com"),
+                None,
+                &["other.example.com"],
+                true,
+            ),
+            (
+                Some("evil.example.com"),
+                Some("cdn.example.com"),
+                None,
+                &[],
+                false,
+            ),
+            (
+                Some("sub.cdn.example.com"),
+                Some("cdn.example.com"),
+                None,
+                &[],
+                false,
+            ),
+            (
+                Some("cdn.example.com.evil.com"),
+                Some("cdn.example.com"),
+                None,
+                &[],
+                false,
+            ),
+            (
+                Some("CDN.example.com"),
+                Some("cdn.example.com"),
+                None,
+                &[],
+                false,
+            ),
+            (Some("cdn.example.com"), None, None, &[], false),
+            (
+                Some("cdn.example.com"),
+                None,
+                Some("cdn.example.com"),
+                &[],
+                false,
+            ),
+            (None, Some("cdn.example.com"), None, &[], false),
+            (None, None, None, &["cdn.example.com"], false),
+            (
+                Some("127.0.0.1:9999"),
+                Some("cdn.example.com"),
+                None,
+                &[],
+                false,
+            ),
+        ];
+        for (extracted, target, sub, extra, expected) in cases {
+            let extra_owned: Vec<String> = extra.iter().map(|h| h.to_string()).collect();
+            assert_eq!(
+                proxy_host_allowed(*extracted, *target, *sub, &extra_owned),
+                *expected,
+                "case extracted={extracted:?} target={target:?} sub={sub:?} extra={extra:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_host_whitelist_rejects_missing_target_host() {
         let target_host: Option<&str> = None;
@@ -1333,20 +2036,29 @@ mod tests {
 </Period>
 </MPD>"#;
 
-        let rewritten =
-            rewrite_dash_manifest(manifest, 8888, Some("sacdn.example.com"), None, None);
+        let (rewritten, _) = rewrite_dash_manifest(
+            manifest,
+            8888,
+            "tok123",
+            Some("sacdn.example.com"),
+            Some("https"),
+            None,
+            None,
+        );
         assert!(
             rewritten.contains("https://standards.iso.org/schema.xsd"),
             "XML namespace schema must not be corrupted"
         );
 
         assert!(
-            rewritten.contains("http://127.0.0.1:8888/https/sacdn.example.com/dash/123/1080.mp4"),
+            rewritten
+                .contains("http://127.0.0.1:8888/tok123/https/sacdn.example.com/dash/123/1080.mp4"),
             "Matching host BaseURL must be rewritten to proxy route"
         );
 
         assert!(
-            rewritten.contains("http://127.0.0.1:8888/https/sacdn.example.com/dash/123/init.m4s"),
+            rewritten
+                .contains("http://127.0.0.1:8888/tok123/https/sacdn.example.com/dash/123/init.m4s"),
             "Matching host initialization URL must be rewritten to proxy route"
         );
 
@@ -1357,10 +2069,85 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_dash_manifest_foreign_urls() {
+        let manifest = r#"<MPD xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Period><BaseURL>https://sacdn.example.com/dash/</BaseURL><AdaptationSet><Role schemeIdUri="http://dashif.org/guidelines/trickmode" value="main"/><SegmentTemplate initialization="https://other-cdn.example.com/init.m4s" media="https://other-cdn.example.com/seg-$Number$.m4s"/><SegmentTemplate initialization="//audio.example.com/init.m4s" media="/dash/abs-$Number$.m4s"/></AdaptationSet></Period></MPD>"#;
+        let (rewritten, authorities) = rewrite_dash_manifest(
+            manifest,
+            8888,
+            "tok123",
+            Some("sacdn.example.com"),
+            Some("https"),
+            None,
+            None,
+        );
+        assert!(
+            rewritten.contains("http://127.0.0.1:8888/tok123/https/other-cdn.example.com/init.m4s"),
+            "other-host template URL must be proxied: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("http://127.0.0.1:8888/tok123/https/audio.example.com/init.m4s"),
+            "scheme-relative URL must be proxied: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(
+                "http://127.0.0.1:8888/tok123/https/sacdn.example.com/dash/abs-$Number$.m4s"
+            ),
+            "absolute-path URL must be proxied on target host: {rewritten}"
+        );
+        assert!(
+            !rewritten.contains(r#"media="/dash/abs-$Number$.m4s"/>"#)
+                && rewritten.contains(r#"abs-$Number$.m4s"/>"#),
+            "self-closing tag must stay valid XML: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#),
+            "XML namespace URI must not be rewritten: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"schemeIdUri="http://dashif.org/guidelines/trickmode""#),
+            "schemeIdUri must not be rewritten: {rewritten}"
+        );
+        assert!(!authorities.iter().any(|a| a == "www.w3.org"));
+        assert!(!authorities.iter().any(|a| a == "dashif.org"));
+        assert!(authorities.iter().any(|a| a == "other-cdn.example.com"));
+        assert!(authorities.iter().any(|a| a == "audio.example.com"));
+    }
+
+    #[test]
+    fn test_rewrite_dash_manifest_namespaced_period_and_https_scheme() {
+        let manifest = r#"<dash:MPD><dash:Period><dash:AdaptationSet><dash:SegmentTemplate media="/seg/$Number$.m4s"/></dash:AdaptationSet></dash:Period></dash:MPD>"#;
+        let (rewritten, _) = rewrite_dash_manifest(
+            manifest,
+            8888,
+            "tok",
+            Some("cdn.example.com"),
+            Some("https"),
+            Some("https://subs.example.com/en.srt"),
+            None,
+        );
+        assert!(
+            rewritten.contains("http://127.0.0.1:8888/tok/https/cdn.example.com/seg/$Number$.m4s"),
+            "HTTPS target scheme must be preserved for /... paths: {rewritten}"
+        );
+        assert!(
+            rewritten.ends_with("</dash:Period></dash:MPD>"),
+            "namespaced </dash:Period> must be preserved: {rewritten}"
+        );
+    }
+
+    #[test]
     fn test_rewrite_dash_manifest_with_explicit_port() {
         let manifest = r#"<MPD><Period><BaseURL>https://cdn.example.com:8080/dash/seg.mp4</BaseURL></Period></MPD>"#;
-        let rewritten =
-            rewrite_dash_manifest(manifest, 9999, Some("cdn.example.com:8080"), None, None);
+        let rewritten = rewrite_dash_manifest(
+            manifest,
+            9999,
+            "",
+            Some("cdn.example.com:8080"),
+            Some("https"),
+            None,
+            None,
+        )
+        .0;
         assert!(
             rewritten.contains("http://127.0.0.1:9999/https/cdn.example.com:8080/dash/seg.mp4"),
             "Port must be preserved in proxy route"
@@ -1376,7 +2163,7 @@ mod tests {
 
         let url = "https://cdn.example.com/subs.SRT?token=abc123&expires=999#top";
         let out = String::from_utf8(format_proxy_response_headers(&headers, url, false)).unwrap();
-        assert_eq!(out.matches("Access-Control-Allow-Origin: *").count(), 1);
+        assert_eq!(out.matches("Access-Control-Allow-Origin").count(), 0);
         assert_eq!(out.matches("Content-Type: application/x-subrip").count(), 1);
         assert_eq!(out.matches("Connection: close").count(), 1);
         assert!(!out.contains("text/plain"));
@@ -1392,7 +2179,7 @@ mod tests {
 
         let url = "https://cdn.example.com/subs.vtt";
         let out = String::from_utf8(format_proxy_response_headers(&headers, url, false)).unwrap();
-        assert_eq!(out.matches("Access-Control-Allow-Origin: *").count(), 1);
+        assert_eq!(out.matches("Access-Control-Allow-Origin").count(), 0);
         assert_eq!(out.matches("Content-Type: text/vtt").count(), 1);
         assert!(!out.contains("application/octet-stream"));
         assert!(out.contains("content-length: 500"));
@@ -1406,7 +2193,7 @@ mod tests {
 
         let url = "https://cdn.example.com/video.mp4";
         let out = String::from_utf8(format_proxy_response_headers(&headers, url, true)).unwrap();
-        assert_eq!(out.matches("Access-Control-Allow-Origin: *").count(), 1);
+        assert_eq!(out.matches("Access-Control-Allow-Origin").count(), 0);
         assert!(out.contains("content-type: video/mp4"));
         assert!(!out.contains("application/x-subrip"));
         assert!(!out.contains("text/vtt"));
@@ -1589,6 +2376,7 @@ mod tests {
         let target_url = format!("http://{addr}/dash/index.mpd");
         let ctx = ProxyContext {
             proxy_port: addr.port(),
+            token: String::new(),
             client: crate::net::http_client_builder_base().build().unwrap(),
             auth_headers: Arc::new(Vec::new()),
             target_host: Some(addr.to_string()),
@@ -1596,6 +2384,8 @@ mod tests {
             max_height: Some(720),
             segment_cache: Arc::new(SegmentCache::default()),
             manifest_cache: Arc::new(Mutex::new(None)),
+            extra_hosts: Arc::new(Mutex::new(Vec::new())),
+            trusted_target: false,
         };
 
         warmup_dash_sidecar(&ctx, &target_url).await;
@@ -1691,8 +2481,9 @@ mod tests {
         assert_eq!(
             local,
             format!(
-                "http://127.0.0.1:{}/http/127.0.0.1:{origin_port}/media/file.mp4",
-                relay.port()
+                "http://127.0.0.1:{}/{}/http/127.0.0.1:{origin_port}/media/file.mp4",
+                relay.port(),
+                relay.token
             )
         );
 
@@ -1714,13 +2505,32 @@ mod tests {
             .unwrap();
         let response = local_test_client()
             .get(format!(
-                "http://127.0.0.1:{}/https/attacker.example/steal",
-                relay.port()
+                "http://127.0.0.1:{}/{}/https/attacker.example/steal",
+                relay.port(),
+                relay.token
             ))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_in_process_relay_requires_its_token() {
+        let relay = StreamRelay::start("http://127.0.0.1:9/never.mp4", Vec::new(), None, None)
+            .await
+            .unwrap();
+        for prefix in ["", "/wrong-token"] {
+            let response = local_test_client()
+                .get(format!(
+                    "http://127.0.0.1:{}{prefix}/http/127.0.0.1:9/never.mp4",
+                    relay.port()
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+        }
     }
 
     #[tokio::test]
@@ -1764,5 +2574,39 @@ mod tests {
             extract_target_url(&relay_path("https://cdn.example/a/b.mpd?sig=1")),
             Some("https://cdn.example/a/b.mpd?sig=1".to_string())
         );
+    }
+
+    #[test]
+    fn test_is_forbidden_proxy_host_blocks_private_and_metadata_targets() {
+        assert!(is_forbidden_proxy_host(
+            &url::Url::parse("http://127.0.0.1:8080/")
+                .unwrap()
+                .host()
+                .unwrap()
+        ));
+        assert!(is_forbidden_proxy_host(
+            &url::Url::parse("http://169.254.169.254/latest/meta-data/")
+                .unwrap()
+                .host()
+                .unwrap()
+        ));
+        assert!(is_forbidden_proxy_host(
+            &url::Url::parse("http://10.0.0.1/").unwrap().host().unwrap()
+        ));
+        assert!(is_forbidden_proxy_host(
+            &url::Url::parse("http://localhost/")
+                .unwrap()
+                .host()
+                .unwrap()
+        ));
+        assert!(is_forbidden_proxy_host(
+            &url::Url::parse("http://[::1]/").unwrap().host().unwrap()
+        ));
+        assert!(!is_forbidden_proxy_host(
+            &url::Url::parse("https://cdn.example.com/")
+                .unwrap()
+                .host()
+                .unwrap()
+        ));
     }
 }

@@ -57,9 +57,9 @@ impl App {
         self.state.dirty = true;
         self.persist_config();
         if provider == ProviderKind::MovieBox {
-            let client = self.service.client.clone();
+            let service = self.service.clone();
             tokio::spawn(async move {
-                let _ = client.init().await;
+                let _ = service.init_moviebox().await;
             });
         }
         if let Some(query) = previous_query.filter(|q| !q.is_empty() && !q.starts_with('/')) {
@@ -354,6 +354,8 @@ impl App {
                     self.state.is_resolving_playback = false;
                     self.state.player_picker_popup = false;
                     self.state.player_picker_state.select(None);
+                    self.state.player_picker_players.clear();
+                    self.state.pending_playback_source = None;
                     self.state.settings_player_picker = false;
                     return None;
                 }
@@ -367,10 +369,7 @@ impl App {
                     self.state.subtitle_list.clear();
                     self.state.subtitle_list_state.select(None);
                     if is_dl {
-                        self.state.is_waiting_for_download_stream = false;
-                        self.state.download_queue.clear();
-                        self.state.download_queue_total = 0;
-                        self.state.season_subtitle_preference = None;
+                        self.state.reset_download_queue();
                         self.state
                             .set_status_default("Download subtitle selection cancelled.");
                     } else {
@@ -447,7 +446,6 @@ impl App {
                             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                         self.request_tasks.cancel_details();
                         self.request_tasks.cancel_streams();
-                        self.request_tasks.cancel_stream_pool_init();
                         self.request_tasks.cancel_episode_prefetch();
                         self.request_tasks.cancel_playback_resolve();
                         self.state.in_flight_posters.clear();
@@ -500,13 +498,14 @@ impl App {
 
             Action::MoveUp => {
                 if self.state.player_picker_popup {
-                    if self.state.available_players.is_empty() {
+                    let len = self.state.effective_picker_players().len();
+                    if len == 0 {
                         return None;
                     }
                     let i = match self.state.player_picker_state.selected() {
                         Some(i) => {
-                            if i == 0 {
-                                self.state.available_players.len().saturating_sub(1)
+                            if i == 0 || i >= len {
+                                len.saturating_sub(1)
                             } else {
                                 i - 1
                             }
@@ -590,10 +589,11 @@ impl App {
 
             Action::MoveDown => {
                 if self.state.player_picker_popup {
-                    if self.state.available_players.is_empty() {
+                    let len = self.state.effective_picker_players().len();
+                    if len == 0 {
                         return None;
                     }
-                    let max_idx = self.state.available_players.len().saturating_sub(1);
+                    let max_idx = len.saturating_sub(1);
                     let i = match self.state.player_picker_state.selected() {
                         Some(i) => {
                             if i >= max_idx {
@@ -747,10 +747,17 @@ impl App {
             Action::Submit => {
                 if self.state.player_picker_popup {
                     let idx = self.state.player_picker_state.selected().unwrap_or(0);
-                    if let Some(player) = self.state.available_players.get(idx).copied() {
+                    if let Some(player) = self.state.effective_picker_players().get(idx).copied() {
                         self.state.player_picker_popup = false;
+                        self.state.player_picker_players.clear();
                         self.remember_player_preference(player);
+                        let from_settings = self.state.settings_player_picker;
                         self.state.settings_player_picker = false;
+                        if !from_settings
+                            && let Some(source) = self.state.pending_playback_source.take()
+                        {
+                            self.dispatch_playback_or_notify(source);
+                        }
                     }
                     return None;
                 }
@@ -772,7 +779,7 @@ impl App {
                             url: link,
                             headers: vec![(
                                 "User-Agent".to_string(),
-                                self.service.client.user_agent().to_string(),
+                                self.service.user_agent().to_string(),
                             )],
                             subtitle: sub_url,
                             source_label: "Direct".to_string(),
@@ -794,8 +801,17 @@ impl App {
                         self.state.season_subtitle_preference = Some(selected_language);
                     }
 
+                    let (token_gen, token_subj) = self.current_playback_token();
                     self.action_sender
-                        .send(Action::DownloadStream(sub_url_final))
+                        .send(Action::DownloadStream(
+                            sub_url_final,
+                            Some(Box::new((
+                                token_gen,
+                                token_subj,
+                                self.state.selected_season,
+                                self.state.selected_episode,
+                            ))),
+                        ))
                         .ok();
                     return None;
                 }
@@ -824,10 +840,17 @@ impl App {
                         idx_opt.and_then(|idx| self.state.search_results.get(idx).cloned());
                     if let Some(item) = item_opt {
                         if self.state.is_tv_mode || item.stype == 3 {
+                            let headers = self
+                                .state
+                                .tv_channels
+                                .iter()
+                                .find(|c| c.stream_url == item.id)
+                                .map(|c| c.headers.clone())
+                                .unwrap_or_default();
                             let source = crate::providers::models::PlaybackSource {
                                 provider: item.provider,
                                 url: item.id.clone(),
-                                headers: Vec::new(),
+                                headers,
                                 subtitle: None,
                                 source_label: "Live TV".to_string(),
                                 max_height: None,

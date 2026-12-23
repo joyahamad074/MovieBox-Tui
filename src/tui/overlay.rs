@@ -23,26 +23,52 @@ pub struct PickerSpec<'a> {
     pub show_counter: bool,
 }
 
-pub fn picker_layout(
+fn picker_layout_inner(
     area: Rect,
     items: &[String],
-    _confirm_label: &str,
+    confirm_label: &str,
     minimum_width: u16,
+    item_padding: usize,
 ) -> Rect {
     let visible_rows = items.len().clamp(1, max_picker_rows(area));
+    let scroll_col = usize::from(items.len() > visible_rows);
     let content_width = items
         .iter()
         .map(|item| crate::tui::text::width(item))
         .max()
         .unwrap_or(0)
-        .saturating_add(2);
+        .saturating_add(2 + item_padding + scroll_col);
+    let hint_min = if confirm_label.is_empty() {
+        0
+    } else {
+        crate::tui::text::width(confirm_label).saturating_add(28)
+    };
+    let effective_min = minimum_width.max(hint_min as u16);
     centered(
         area,
         content_width as u16,
         (visible_rows as u16 + 2).max(3),
-        minimum_width,
+        effective_min,
         64,
     )
+}
+
+pub fn picker_layout(
+    area: Rect,
+    items: &[String],
+    confirm_label: &str,
+    minimum_width: u16,
+) -> Rect {
+    picker_layout_inner(area, items, confirm_label, minimum_width, 0)
+}
+
+pub fn picker_padded_layout(
+    area: Rect,
+    items: &[String],
+    confirm_label: &str,
+    minimum_width: u16,
+) -> Rect {
+    picker_layout_inner(area, items, confirm_label, minimum_width, 4)
 }
 
 pub fn settings_picker_layout(
@@ -57,10 +83,11 @@ pub fn settings_picker_layout(
         .map(|item| crate::tui::text::width(item))
         .max()
         .unwrap_or(0);
+    let visible_rows = items.len().clamp(1, max_picker_rows(area));
+    let scroll_col = u16::from(items.len() > visible_rows);
     let max_avail_w = settings_area.width.saturating_sub(2).max(1);
     let min_w = minimum_width.min(max_avail_w).max(1);
-    let content_width = (max_item_w as u16 + 4).clamp(min_w, max_avail_w);
-    let visible_rows = items.len().clamp(1, max_picker_rows(area));
+    let content_width = (max_item_w as u16 + 4 + scroll_col).clamp(min_w, max_avail_w);
     let popup_height = (visible_rows as u16 + 2).min(area.height.saturating_sub(2));
     let x = settings_area.x + settings_area.width.saturating_sub(content_width) / 2;
     let y = settings_area.y + settings_area.height.saturating_sub(popup_height) / 2;
@@ -184,7 +211,7 @@ pub fn help_modal_layout(area: Rect, desired_width: u16, desired_height: u16) ->
 
 pub fn overview_modal_layout_with_wrapped(area: Rect, content: &str) -> (Rect, Vec<String>) {
     let available_w = area.width.saturating_sub(4);
-    let width = 72u16.min(available_w).max(36);
+    let width = 72u16.min(available_w).max(36.min(available_w));
     let inner_w = width.saturating_sub(4) as usize;
     let wrapped = crate::tui::text::wrap_text(content, inner_w);
     let content_lines = wrapped.len();
@@ -216,9 +243,11 @@ pub fn overview_modal(
 
     let has_scroll = total_lines > inner_h;
 
+    let display_title =
+        crate::tui::text::truncate_width(title.trim(), (popup.width as usize).saturating_sub(4));
     let title_line = Line::from(vec![
         Span::raw(" "),
-        Span::styled(title, theme.title.add_modifier(Modifier::BOLD)),
+        Span::styled(display_title, theme.title.add_modifier(Modifier::BOLD)),
         Span::raw(" "),
     ]);
 
@@ -260,7 +289,7 @@ pub fn picker(
     theme: &Theme,
     basic_terminal: bool,
 ) {
-    let popup = picker_layout(area, items, spec.confirm_label, spec.minimum_width);
+    let popup = picker_padded_layout(area, items, spec.confirm_label, spec.minimum_width);
     picker_at(
         frame,
         area,
@@ -361,8 +390,19 @@ pub fn picker_with_lines_at<'a>(
     } else {
         spec.title.to_string()
     };
-    let inner = crate::tui::widgets::ModalFrame::new(&title, theme, basic_terminal)
-        .render(frame, popup, area);
+    let mut modal = crate::tui::widgets::ModalFrame::new(&title, theme, basic_terminal);
+    if !spec.confirm_label.is_empty() {
+        modal = modal.title_bottom(Line::from(vec![
+            Span::raw(" "),
+            Span::styled("[Enter] ", theme.shortcut),
+            Span::styled(spec.confirm_label.to_string(), theme.text),
+            Span::raw("  "),
+            Span::styled("[Esc] ", theme.shortcut),
+            Span::styled("Cancel", theme.text),
+            Span::raw(" "),
+        ]));
+    }
+    let inner = modal.render(frame, popup, area);
     let list_items = lines
         .iter()
         .map(|line| ListItem::new(line.clone()).style(theme.text))
@@ -437,6 +477,7 @@ struct NotificationCard<'a> {
     rect: Rect,
     inner_width: usize,
     msg_lines: Vec<String>,
+    hidden_after: usize,
 }
 
 fn notification_badge(kind: NotificationKind, basic_terminal: bool) -> &'static str {
@@ -519,10 +560,26 @@ fn compute_notification_cards<'a>(
         let inner_width = (target_card_width.saturating_sub(4) as usize).max(1);
 
         let msg_lines: Vec<String> = if has_message {
-            crate::tui::text::wrap_text(&notification.message, inner_width)
-                .into_iter()
-                .take(max_msg_lines)
-                .collect()
+            let wrapped = crate::tui::text::wrap_text(&notification.message, inner_width);
+            let overflow = wrapped.len() > max_msg_lines;
+            let mut shown: Vec<String> = wrapped.into_iter().take(max_msg_lines).collect();
+            if overflow && let Some(last) = shown.last_mut() {
+                let ellipsis = if basic_terminal { "..." } else { "…" };
+                let ellipsis_w = ellipsis.chars().count();
+                let mut trimmed = String::new();
+                let mut width = 0;
+                for ch in last.chars() {
+                    let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if width + w + ellipsis_w > inner_width {
+                        break;
+                    }
+                    trimmed.push(ch);
+                    width += w;
+                }
+                trimmed.push_str(ellipsis);
+                *last = trimmed;
+            }
+            shown
         } else {
             Vec::new()
         };
@@ -550,9 +607,16 @@ fn compute_notification_cards<'a>(
             rect,
             inner_width,
             msg_lines,
+            hidden_after: 0,
         });
 
         y = y.saturating_sub(1);
+    }
+    let hidden = notifications.len().saturating_sub(cards.len());
+    if hidden > 0
+        && let Some(last) = cards.last_mut()
+    {
+        last.hidden_after = hidden;
     }
     cards
 }
@@ -572,10 +636,23 @@ pub fn notifications(
         crate::tui::clear_area(frame, card.rect, theme);
 
         let mut lines = Vec::new();
-        lines.push(Line::from(vec![Span::styled(
-            crate::tui::text::truncate_width(&card.notification.title, card.inner_width),
+        let suffix = if card.hidden_after > 0 {
+            Some(format!(" (+{} more)", card.hidden_after))
+        } else {
+            None
+        };
+        let title_budget = match &suffix {
+            Some(s) => card.inner_width.saturating_sub(s.len()),
+            None => card.inner_width,
+        };
+        let mut title_spans = vec![Span::styled(
+            crate::tui::text::truncate_width(&card.notification.title, title_budget),
             badge_style.add_modifier(Modifier::BOLD),
-        )]));
+        )];
+        if let Some(s) = suffix {
+            title_spans.push(Span::styled(s, theme.muted));
+        }
+        lines.push(Line::from(title_spans));
 
         for line in &card.msg_lines {
             lines.push(Line::from(vec![Span::styled(
@@ -747,10 +824,13 @@ pub struct UpdateModalLayout {
 }
 
 pub fn update_modal_layout(area: Rect, notes: &str) -> UpdateModalLayout {
-    let has_managed_notice = std::env::current_exe()
-        .ok()
-        .map(|p| crate::updater::apply::detect_environment(&p).has_managed_notice())
-        .unwrap_or(false);
+    static MANAGED_NOTICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let has_managed_notice = *MANAGED_NOTICE.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .map(|p| crate::updater::apply::detect_environment(&p).has_managed_notice())
+            .unwrap_or(false)
+    });
     update_modal_layout_with_env(area, notes, has_managed_notice)
 }
 
@@ -777,7 +857,7 @@ pub fn update_modal_layout_with_env(
     let available_w = area.width.saturating_sub(4);
     let desired_w = max_w.min(available_w).max(min_w.min(available_w));
 
-    let managed_rows: u16 = if has_managed_notice { 1 } else { 0 };
+    let managed_rows: u16 = if has_managed_notice { 2 } else { 0 };
     let available_height = area.height.saturating_sub(4);
     let available_note_rows =
         (available_height.saturating_sub(managed_rows + 4) as usize).clamp(1, 10);
@@ -1223,5 +1303,14 @@ mod tests {
         );
         assert!(layout.width >= 20);
         assert!(layout.height >= 3);
+    }
+
+    #[test]
+    fn test_update_modal_layout_managed_notice_reserves_two_rows() {
+        let area = Rect::new(0, 0, 100, 30);
+        let notes = "- Fix bug";
+        let unmanaged = update_modal_layout_with_env(area, notes, false);
+        let managed = update_modal_layout_with_env(area, notes, true);
+        assert_eq!(managed.popup_area.height, unmanaged.popup_area.height + 2);
     }
 }

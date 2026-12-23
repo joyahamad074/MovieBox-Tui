@@ -1,8 +1,8 @@
 # Release Checklist
 
-Use this before calling a new build production-ready. Static gates are necessary but not
-sufficient for this project because player launch, terminal rendering, and Termux
-chooser behavior depend on the real runtime environment.
+Run through this list before tagging a release. Static gates alone are not
+enough because player launch, terminal rendering, and Termux chooser behavior
+depend on the real runtime environment.
 
 ## 1. Static gates
 
@@ -84,7 +84,7 @@ Confirm:
 
 ## 5. Termux / Android checks
 
-Verify on a real Termux device before calling the desktop release production-ready:
+Verify on a real Termux device before shipping:
 
 - app starts normally
 - app does not reproduce the historical `rustls-platform-verifier` initialization panic
@@ -98,8 +98,10 @@ This remains mandatory because chooser behavior is device/environment dependent.
 
 Verify the published release contains:
 
-- expected archives for macOS, Linux x64, Linux arm64, Android arm64, Windows x64, and Windows arm64
-- `SHA256SUMS`
+- expected archives for macOS x64, macOS arm64, macOS Universal, Linux x64, Linux arm64, Linux armv7, Android arm64, Windows x64, and Windows arm64
+- `SHA256SUMS` with the `# release <tag>` binding line, plus `SHA256SUMS.sig`
+- `install.sh` and `install.ps1` as release assets (the pinned
+  `releases/latest/download/install.*` URLs in the READMEs resolve to these)
 - working install scripts / formula references
 
 Spot-check:
@@ -108,11 +110,25 @@ Spot-check:
 - `install.ps1`
 - Homebrew formula install path
 
+Sequencing: the Formula entry and the pinned `releases/latest/download/…`
+URLs only work once the release publishing those assets exists. Land the
+workflow/code changes, cut the release, and only then push the Formula and
+README/docs URL updates. Pushing them first leaves a window where
+`brew install` and the install one-liners 404.
+
+Repairs: a release published before signed checksums existed (no
+`SHA256SUMS.sig`, or no `# release <tag>` line) cannot be installed by
+current installers. Run the manually dispatched
+**Backfill Release Signature** workflow (`backfill-release-signature.yml`)
+with that tag; it appends the binding line if needed, signs, verifies
+against `dist/pubkey.pem`, and re-uploads both files without touching the
+archives.
+
 ## Exit criteria
 
-Only call the release production-ready when:
+A release is ready to ship when:
 
 - all static gates pass
 - the relevant GitHub Actions workflows pass
 - the runtime checks above were performed on real target environments
-- no open blocker remains in `docs/known-issues.md` for the release target
+- no open blocker remains in `docs/debugging.md` for the release target

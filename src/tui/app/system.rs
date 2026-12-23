@@ -2,21 +2,73 @@ use super::App;
 use crate::tui::{action::Action, overlay::NotificationKind, state::Screen};
 
 impl App {
+    pub(super) fn toggle_auto_update(&mut self) {
+        self.state.auto_update = !self.state.auto_update;
+        self.persist_config();
+    }
+
+    pub(super) fn toggle_streaming_enabled(&mut self) {
+        let enable_req = !self.state.streaming_enabled;
+        if !enable_req && !self.state.can_disable_streaming_mode() {
+            self.state.notify(
+                crate::tui::overlay::NotificationKind::Warning,
+                "Streaming Mode",
+                "At least one mode must remain active.",
+            );
+        } else {
+            self.state.streaming_enabled = enable_req;
+            if !self.state.streaming_enabled && !self.state.is_tv_mode && self.state.tv_enabled {
+                self.switch_mode(crate::tui::state::AppMode::Tv, false);
+                self.state.show_settings_popup = true;
+            } else {
+                self.persist_config();
+            }
+        }
+    }
+
+    pub(super) fn toggle_tv_enabled(&mut self) {
+        let enable_req = !self.state.tv_enabled;
+        if !enable_req && !self.state.can_disable_tv_mode() {
+            self.state.notify(
+                crate::tui::overlay::NotificationKind::Warning,
+                "Live TV Mode",
+                "At least one mode must remain active.",
+            );
+        } else {
+            self.state.tv_enabled = enable_req;
+            if !self.state.tv_enabled && self.state.is_tv_mode && self.state.streaming_enabled {
+                self.switch_mode(crate::tui::state::AppMode::Streaming, false);
+                self.state.show_settings_popup = true;
+            } else {
+                self.persist_config();
+            }
+        }
+    }
+
+    pub(super) fn open_sources_popup(&mut self) {
+        self.state.show_sources_popup = true;
+        if self.state.sources_list_state.selected().is_none() {
+            self.state.sources_list_state.select(Some(0));
+        }
+    }
+
     pub(super) async fn handle_system(&mut self, action: Action) -> Option<()> {
         match action {
             Action::Tick => {
-                let mut needs_redraw = (self.state.is_loading && self.state.tick_count % 5 == 0)
+                let mut needs_redraw = (self.state.is_loading && self.state.tick_count % 2 == 0)
                     || self.state.tick_count < 15;
                 self.state.tick_count = self.state.tick_count.wrapping_add(1);
                 if !self.state.notifications.is_empty() {
-                    needs_redraw = true;
                     self.state.expire_notifications();
+                    if self.state.tick_count % 5 == 0 {
+                        needs_redraw = true;
+                    }
                 }
                 if self.state.status_timer > 0 {
-                    needs_redraw = true;
                     self.state.status_timer -= 1;
                     if self.state.status_timer == 0 {
                         self.state.status_message.clear();
+                        needs_redraw = true;
                     }
                 }
                 if let Some((time, _, _)) = self.state.last_resize_time {
@@ -65,6 +117,17 @@ impl App {
                     }
                 }
 
+                if self
+                    .state
+                    .pending_preview
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() >= std::time::Duration::from_millis(300))
+                {
+                    if let Some((id, _)) = self.state.pending_preview.take() {
+                        self.action_sender.send(Action::FetchPreviewNow(id)).ok();
+                    }
+                }
+
                 if self.state.pending_episode_fetch.is_some()
                     && self.state.last_episode_nav.elapsed()
                         >= std::time::Duration::from_millis(300)
@@ -110,6 +173,29 @@ impl App {
                                     "Resolved {} direct stream sources (cached).",
                                     count
                                 ));
+                                self.state.is_fetching_streams = false;
+                                self.state.has_streams_settled = true;
+                                self.state.stream_error = None;
+                                self.state.dirty = true;
+                                if self.state.is_waiting_for_download_stream {
+                                    self.state.is_waiting_for_download_stream = false;
+                                    let (token_gen, token_subj) = self.current_playback_token();
+                                    self.action_sender
+                                        .send(Action::DownloadStream(
+                                            None,
+                                            Some(Box::new((
+                                                token_gen,
+                                                token_subj,
+                                                self.state.selected_season,
+                                                self.state.selected_episode,
+                                            ))),
+                                        ))
+                                        .ok();
+                                }
+                                if self.state.auto_play_on_ready {
+                                    self.state.auto_play_on_ready = false;
+                                    self.action_sender.send(Action::PlayStream).ok();
+                                }
                             }
                         }
 
@@ -259,6 +345,8 @@ impl App {
                     self.state.active_details_request.wrapping_add(1);
                 self.state.active_resource_request =
                     self.state.active_resource_request.wrapping_add(1);
+                self.state.active_homepage_request =
+                    self.state.active_homepage_request.wrapping_add(1);
                 self.reset_transient_overlays();
                 self.state.active_screen = Screen::Home;
                 self.state.input_mode = crate::tui::state::InputMode::Normal;
@@ -305,7 +393,7 @@ impl App {
                 let open = !self.state.show_settings_popup;
                 if open {
                     self.reset_transient_overlays();
-                    for player in crate::tui::player::detect() {
+                    for player in crate::player::detect() {
                         if !self.state.available_players.contains(&player) {
                             self.state.available_players.push(player);
                         }
@@ -347,10 +435,7 @@ impl App {
             Action::SettingsAdjustValue(forward) => match self.state.settings_category {
                 crate::tui::state::SettingsCategory::General => {
                     match self.state.settings_selected_row {
-                        0 => {
-                            self.state.auto_update = !self.state.auto_update;
-                            self.persist_config();
-                        }
+                        0 => self.toggle_auto_update(),
                         1 => {
                             self.state.cycle_settings_player(forward);
                             self.persist_config();
@@ -360,48 +445,9 @@ impl App {
                 }
                 crate::tui::state::SettingsCategory::ContentModes => {
                     match self.state.settings_selected_row {
-                        0 => {
-                            let enable_req = !self.state.streaming_enabled;
-                            if !enable_req && !self.state.can_disable_streaming_mode() {
-                                self.state.notify(
-                                    NotificationKind::Warning,
-                                    "Streaming Mode",
-                                    "At least one mode must remain active.",
-                                );
-                            } else {
-                                self.state.streaming_enabled = enable_req;
-                                self.persist_config();
-                                if !self.state.streaming_enabled && !self.state.is_tv_mode {
-                                    if self.state.tv_enabled {
-                                        self.state.set_mode(crate::tui::state::AppMode::Tv);
-                                    }
-                                }
-                            }
-                        }
-                        1 => {
-                            self.state.show_sources_popup = true;
-                            if self.state.sources_list_state.selected().is_none() {
-                                self.state.sources_list_state.select(Some(0));
-                            }
-                        }
-                        2 => {
-                            let enable_req = !self.state.tv_enabled;
-                            if !enable_req && !self.state.can_disable_tv_mode() {
-                                self.state.notify(
-                                    NotificationKind::Warning,
-                                    "Live TV Mode",
-                                    "At least one mode must remain active.",
-                                );
-                            } else {
-                                self.state.tv_enabled = enable_req;
-                                self.persist_config();
-                                if !self.state.tv_enabled && self.state.is_tv_mode {
-                                    if self.state.streaming_enabled {
-                                        self.state.set_mode(crate::tui::state::AppMode::Streaming);
-                                    }
-                                }
-                            }
-                        }
+                        0 => self.toggle_streaming_enabled(),
+                        1 => self.open_sources_popup(),
+                        2 => self.toggle_tv_enabled(),
                         _ => {}
                     }
                 }
@@ -420,18 +466,16 @@ impl App {
             Action::SettingsActivateRow => match self.state.settings_category {
                 crate::tui::state::SettingsCategory::General => {
                     match self.state.settings_selected_row {
-                        0 => {
-                            self.state.auto_update = !self.state.auto_update;
-                            self.persist_config();
-                        }
+                        0 => self.toggle_auto_update(),
                         1 => {
                             if self.state.available_players.is_empty() {
-                                let detected = crate::tui::player::detect();
+                                let detected = crate::player::detect();
                                 if !detected.is_empty() {
                                     self.state.available_players = detected;
                                 }
                             }
                             if !self.state.available_players.is_empty() {
+                                self.state.player_picker_players.clear();
                                 self.state.settings_player_picker = true;
                                 self.state.player_picker_popup = true;
                                 let selected_idx =
@@ -490,48 +534,9 @@ impl App {
                 }
                 crate::tui::state::SettingsCategory::ContentModes => {
                     match self.state.settings_selected_row {
-                        0 => {
-                            let enable_req = !self.state.streaming_enabled;
-                            if !enable_req && !self.state.can_disable_streaming_mode() {
-                                self.state.notify(
-                                    NotificationKind::Warning,
-                                    "Streaming Mode",
-                                    "At least one mode must remain active.",
-                                );
-                            } else {
-                                self.state.streaming_enabled = enable_req;
-                                self.persist_config();
-                                if !self.state.streaming_enabled && !self.state.is_tv_mode {
-                                    if self.state.tv_enabled {
-                                        self.state.set_mode(crate::tui::state::AppMode::Tv);
-                                    }
-                                }
-                            }
-                        }
-                        1 => {
-                            self.state.show_sources_popup = true;
-                            if self.state.sources_list_state.selected().is_none() {
-                                self.state.sources_list_state.select(Some(0));
-                            }
-                        }
-                        2 => {
-                            let enable_req = !self.state.tv_enabled;
-                            if !enable_req && !self.state.can_disable_tv_mode() {
-                                self.state.notify(
-                                    NotificationKind::Warning,
-                                    "Live TV Mode",
-                                    "At least one mode must remain active.",
-                                );
-                            } else {
-                                self.state.tv_enabled = enable_req;
-                                self.persist_config();
-                                if !self.state.tv_enabled && self.state.is_tv_mode {
-                                    if self.state.streaming_enabled {
-                                        self.state.set_mode(crate::tui::state::AppMode::Streaming);
-                                    }
-                                }
-                            }
-                        }
+                        0 => self.toggle_streaming_enabled(),
+                        1 => self.open_sources_popup(),
+                        2 => self.toggle_tv_enabled(),
                         _ => {}
                     }
                 }
@@ -619,26 +624,6 @@ impl App {
                     }
                 }
             },
-
-            Action::ToggleThemePopup => {
-                let open = !self.state.show_theme_popup;
-                if open {
-                    self.reset_transient_overlays();
-                    self.state.tv_config_popup = false;
-                    self.state.original_theme_kind = Some(self.state.active_theme_kind.clone());
-                    self.state.show_theme_popup = true;
-                    if let Some(idx) = crate::tui::theme::AVAILABLE_THEMES
-                        .iter()
-                        .position(|&t| t.eq_ignore_ascii_case(&self.state.active_theme_kind))
-                    {
-                        self.state.theme_list_state.select(Some(idx));
-                    } else {
-                        self.state.theme_list_state.select(Some(0));
-                    }
-                } else {
-                    self.state.show_theme_popup = false;
-                }
-            }
 
             Action::ShowBrowseMenu => {
                 let current_mode = self.state.mode();
@@ -818,6 +803,7 @@ impl App {
                     return None;
                 }
 
+                crate::updater::reset_update_cancel();
                 self.state.is_updating = true;
                 self.state.update_available = None;
                 self.state.update_progress_msg = Some("Starting self-update...".to_string());
@@ -834,7 +820,13 @@ impl App {
                     let release = match cached_release {
                         Some(r) => r,
                         None => {
-                            match crate::updater::check_release(env!("CARGO_PKG_VERSION")).await {
+                            let check_res = tokio::select! {
+                                res = crate::updater::check_release(env!("CARGO_PKG_VERSION")) => res,
+                                _ = crate::updater::update_cancel_notified() => {
+                                    Err("update cancelled by user".to_string())
+                                }
+                            };
+                            match check_res {
                                 Ok(Some(r)) => r,
                                 Ok(None) => {
                                     update_sender
@@ -855,7 +847,7 @@ impl App {
                     let (progress_tx, mut progress_rx) =
                         tokio::sync::mpsc::unbounded_channel::<String>();
                     let fwd_sender = update_sender.clone();
-                    tokio::spawn(async move {
+                    let fwd_handle = tokio::spawn(async move {
                         while let Some(msg) = progress_rx.recv().await {
                             fwd_sender.send(Action::SelfUpdateProgress(msg)).ok();
                         }
@@ -863,6 +855,8 @@ impl App {
 
                     let outcome =
                         crate::updater::perform_self_update(&release, Some(&progress_tx)).await;
+                    drop(progress_tx);
+                    let _ = fwd_handle.await;
                     update_sender.send(Action::SelfUpdateComplete(outcome)).ok();
                 });
             }
@@ -922,7 +916,57 @@ impl App {
                 self.toggle_provider(provider);
             }
 
+            Action::PlayersDetected(players, clear_android_default) => {
+                self.state.available_players = players;
+                if clear_android_default
+                    && self.state.default_player.as_deref().is_some_and(|p| {
+                        p.eq_ignore_ascii_case("android")
+                            || p.eq_ignore_ascii_case("androidintent")
+                            || p.eq_ignore_ascii_case("android-intent")
+                    })
+                {
+                    self.state.default_player = None;
+                    self.persist_config();
+                }
+            }
+
+            Action::AddonsRefreshed(refreshed) => {
+                let fresh_by_url: std::collections::HashMap<
+                    &str,
+                    &crate::providers::addons::models::InstalledAddon,
+                > = refreshed
+                    .iter()
+                    .map(|a| (a.manifest_url.as_str(), a))
+                    .collect();
+                let mut merged = self.state.installed_addons.clone();
+                let mut changed = false;
+                for addon in &mut merged {
+                    if let Some(fresh) = fresh_by_url.get(addon.manifest_url.as_str()) {
+                        let before = addon.clone();
+                        addon.name = fresh.name.clone();
+                        addon.version = fresh.version.clone();
+                        addon.description = fresh.description.clone();
+                        addon.provides_catalog = fresh.provides_catalog;
+                        addon.provides_meta = fresh.provides_meta;
+                        addon.provides_stream = fresh.provides_stream;
+                        addon.types = fresh.types.clone();
+                        addon.catalogs = fresh.catalogs.clone();
+                        if *addon != before {
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.state.installed_addons = merged;
+                    self.save_installed_addons();
+                }
+            }
+
             Action::CheckBdixNetwork => {
+                self.state.bdix_probe_epoch = self.state.bdix_probe_epoch.wrapping_add(1);
+                let epoch = self.state.bdix_probe_epoch;
+                self.state.bdix_probed = true;
+                self.persist_config();
                 let sender = self.action_sender.clone();
                 tokio::spawn(async move {
                     let reachability = crate::providers::bdix::probe_reachability(
@@ -933,6 +977,7 @@ impl App {
                         .send(Action::BdixProbeResult {
                             circleftp: reachability.circleftp,
                             dhakaflix: reachability.dhakaflix,
+                            epoch,
                         })
                         .ok();
                 });
@@ -941,7 +986,11 @@ impl App {
             Action::BdixProbeResult {
                 circleftp,
                 dhakaflix,
+                epoch,
             } => {
+                if epoch != self.state.bdix_probe_epoch {
+                    return None;
+                }
                 let prev_c = self.state.bdix_circleftp_enabled;
                 let prev_d = self.state.bdix_dhakaflix_enabled;
                 self.state.bdix_circleftp_enabled = circleftp || prev_c;
@@ -980,6 +1029,9 @@ impl App {
     }
 
     fn toggle_provider(&mut self, provider: crate::providers::models::ProviderKind) {
+        if provider.is_bdix() {
+            self.state.bdix_probe_epoch = self.state.bdix_probe_epoch.wrapping_add(1);
+        }
         let currently_enabled = self.state.provider_enabled(provider);
         if currently_enabled {
             let would_remain: Vec<crate::providers::models::ProviderKind> =

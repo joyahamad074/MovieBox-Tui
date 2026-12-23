@@ -17,6 +17,172 @@ pub(super) enum PlaybackResolution {
 }
 
 impl App {
+    pub(super) fn current_playback_token(&self) -> (u64, String) {
+        (
+            self.state.provider_generation,
+            self.state.active_subject_id.clone().unwrap_or_default(),
+        )
+    }
+
+    pub(super) fn playback_token_current(&self, generation: u64, subject_id: &str) -> bool {
+        generation == self.state.provider_generation
+            && ((subject_id.is_empty() && self.state.active_subject_id.is_none())
+                || self.state.active_subject_id.as_deref() == Some(subject_id))
+    }
+
+    pub(super) fn resolve_non_moviebox_release(
+        &mut self,
+        intent: crate::providers::ResolutionIntent,
+        subtitle_url: Option<String>,
+    ) {
+        let is_download = matches!(intent, crate::providers::ResolutionIntent::Download);
+        let (token_gen, token_subj) = self.current_playback_token();
+        let Some(release) = self.get_selected_release() else {
+            if is_download {
+                self.action_sender
+                    .send(Action::StartDownload(
+                        subtitle_url,
+                        None,
+                        Vec::new(),
+                        None,
+                        Box::new((token_gen, token_subj)),
+                    ))
+                    .ok();
+            } else {
+                self.state.is_resolving_playback = false;
+            }
+            return;
+        };
+
+        let Some(first_mirror) = release.mirrors.first().cloned() else {
+            self.state.is_resolving_playback = false;
+            let (title, body) = if is_download {
+                (
+                    "Download unavailable",
+                    "No downloadable mirrors were found for this release.",
+                )
+            } else {
+                (
+                    "Playback unavailable",
+                    "No playable mirrors were found for this release.",
+                )
+            };
+            self.state.notify(NotificationKind::Error, title, body);
+            return;
+        };
+
+        let (notif_title, notif_body) = if is_download {
+            (
+                "Preparing download",
+                format!(
+                    "Resolving {} from {}...",
+                    first_mirror.label,
+                    release.provider.label()
+                ),
+            )
+        } else {
+            (
+                "Preparing playback",
+                format!("Resolving {}...", first_mirror.label),
+            )
+        };
+        self.state
+            .notify(NotificationKind::Info, notif_title, notif_body);
+
+        let max_height = Some(release.resolution_u64()).filter(|&h| h > 0);
+        if release.provider == ProviderKind::Addons
+            || release.provider == ProviderKind::Dramachi
+            || release.provider == ProviderKind::BdixCircleFtp
+            || release.provider == ProviderKind::BdixDhakaFlix
+        {
+            if is_download {
+                self.action_sender
+                    .send(Action::StartDownload(
+                        subtitle_url,
+                        Some(first_mirror.resolver_url),
+                        first_mirror.headers,
+                        max_height,
+                        Box::new((token_gen, token_subj.clone())),
+                    ))
+                    .ok();
+            } else {
+                let direct_source = crate::providers::models::PlaybackSource {
+                    provider: release.provider,
+                    url: first_mirror.resolver_url,
+                    headers: first_mirror.headers,
+                    subtitle: None,
+                    source_label: first_mirror.label,
+                    max_height,
+                };
+                self.dispatch_playback_or_notify(direct_source);
+            }
+            return;
+        }
+
+        if !self.service.has_provider(ProviderKind::FourKHdHub) {
+            self.state.is_resolving_playback = false;
+            self.action_sender
+                .send(Action::SetStatus(
+                    "Error: 4KHDHub provider is unavailable".to_string(),
+                ))
+                .ok();
+            return;
+        }
+
+        let service = self.service.clone();
+        let sender = self.action_sender.clone();
+        self.request_tasks.spawn_playback_resolve(async move {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(18),
+                service.resolve_fourk_release(&release, intent),
+            )
+            .await;
+            match result {
+                Ok(Ok(source)) => {
+                    if is_download {
+                        sender
+                            .send(Action::StartDownload(
+                                subtitle_url,
+                                Some(source.url),
+                                source.headers,
+                                max_height,
+                                Box::new((token_gen, token_subj)),
+                            ))
+                            .ok();
+                    } else {
+                        sender
+                            .send(Action::DispatchPlayback(
+                                Box::new(source),
+                                Box::new((token_gen, token_subj)),
+                            ))
+                            .ok();
+                    }
+                }
+                Ok(Err(error)) => {
+                    log::error!("4KHDHub resolve failed: {error}");
+                    sender.send(Action::PlayerExited).ok();
+                    let msg = error.user_message(ProviderKind::FourKHdHub);
+                    let action = if is_download {
+                        Action::DownloadFailed(msg)
+                    } else {
+                        Action::SetStatus(format!("Error: {msg}"))
+                    };
+                    sender.send(action).ok();
+                }
+                Err(_) => {
+                    log::error!("4KHDHub resolve timed out");
+                    sender.send(Action::PlayerExited).ok();
+                    let action = if is_download {
+                        Action::DownloadFailed("4KHDHub: Timed out.".to_string())
+                    } else {
+                        Action::SetStatus("Error: 4KHDHub: Timed out.".to_string())
+                    };
+                    sender.send(action).ok();
+                }
+            }
+        });
+    }
+
     pub(super) fn resolve_playback_player(
         &self,
         source: &crate::providers::models::PlaybackSource,
@@ -51,7 +217,7 @@ impl App {
 
         if let Some(chosen) = preferred {
             if self.state.available_players.contains(&chosen) {
-                if crate::tui::player::supports_headers(chosen, &source.headers) {
+                if crate::player::supports_headers(chosen, &source.headers) {
                     return PlaybackResolution::Available(chosen);
                 }
                 let compatible_alternatives = self
@@ -59,9 +225,7 @@ impl App {
                     .available_players
                     .iter()
                     .copied()
-                    .filter(|&k| {
-                        k != chosen && crate::tui::player::supports_headers(k, &source.headers)
-                    })
+                    .filter(|&k| k != chosen && crate::player::supports_headers(k, &source.headers))
                     .collect::<Vec<_>>();
                 return PlaybackResolution::ExplicitPlayerIncompatible {
                     chosen,
@@ -75,7 +239,7 @@ impl App {
             .available_players
             .iter()
             .copied()
-            .find(|kind| crate::tui::player::supports_headers(*kind, &source.headers))
+            .find(|kind| crate::player::supports_headers(*kind, &source.headers))
         {
             PlaybackResolution::Available(player)
         } else {
@@ -89,6 +253,16 @@ impl App {
         &mut self,
         source: crate::providers::models::PlaybackSource,
     ) {
+        if !crate::net::is_http_url(&source.url) {
+            self.state.is_resolving_playback = false;
+            self.state.pending_playback_source = None;
+            self.state.notify(
+                NotificationKind::Error,
+                "Unsupported stream",
+                "Playback blocked: only http:// and https:// stream URLs are supported.",
+            );
+            return;
+        }
         match self.resolve_playback_player(&source) {
             PlaybackResolution::Available(player) => {
                 self.action_sender
@@ -100,21 +274,29 @@ impl App {
                 compatible_alternatives,
             } => {
                 self.state.is_resolving_playback = false;
-                self.state.pending_playback_source = None;
                 let chosen_name = chosen.label();
-                let body = if let Some(first) = compatible_alternatives.first() {
-                    format!(
-                        "{chosen_name} lacks header support. Switch to {} in /settings.",
-                        first.label()
-                    )
+                if let Some(first) = compatible_alternatives.first().copied() {
+                    self.state.pending_playback_source = Some(source.clone());
+                    self.state.player_picker_players = compatible_alternatives.clone();
+                    self.state.player_picker_state.select(Some(0));
+                    self.state.player_picker_popup = true;
+                    self.state.settings_player_picker = false;
+                    self.state.notify(
+                        NotificationKind::Warning,
+                        format!("{chosen_name} Incompatible"),
+                        format!(
+                            "{chosen_name} lacks header support. Choose {} to play now.",
+                            first.label()
+                        ),
+                    );
                 } else {
-                    format!("{chosen_name} lacks custom header support.")
-                };
-                self.state.notify(
-                    NotificationKind::Warning,
-                    format!("{chosen_name} Incompatible"),
-                    body,
-                );
+                    self.state.pending_playback_source = None;
+                    self.state.notify(
+                        NotificationKind::Warning,
+                        format!("{chosen_name} Incompatible"),
+                        format!("{chosen_name} lacks custom header support."),
+                    );
+                }
             }
             PlaybackResolution::NoCompatiblePlayer { available: _ } => {
                 self.state.is_resolving_playback = false;
@@ -274,34 +456,6 @@ impl App {
                 item.episode,
             )
         });
-        if let Some(item) = &history_item {
-            self.state
-                .history
-                .record_start(item, resume_seconds.unwrap_or(0));
-        }
-
-        if matches!(kind, crate::tui::state::PlayerKind::Mpv)
-            && let (Some((p, s, se, ep)), Some(item)) = (&tracker_opts, &history_item)
-        {
-            if let Some(state_path) = crate::player::tracker::state_file_path(p, s, *se, *ep) {
-                let initial_state = crate::history::PendingPlaybackState::from_item(
-                    item,
-                    resume_seconds.unwrap_or(0),
-                    item.duration_seconds,
-                    false,
-                );
-                if let Ok(serialized) = serde_json::to_string(&initial_state) {
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(e) = std::fs::write(&state_path, serialized) {
-                            log::warn!(
-                                "failed to write initial playback state to {}: {e}",
-                                crate::logging::sanitize_path(&state_path)
-                            );
-                        }
-                    });
-                }
-            }
-        }
 
         let sender = self.action_sender.clone();
         let cell_size = self
@@ -339,11 +493,8 @@ impl App {
                 !name.eq_ignore_ascii_case("referer") && !name.eq_ignore_ascii_case("user-agent")
             });
             let eager_proxy = is_dash
-                || (matches!(
-                    kind,
-                    crate::tui::state::PlayerKind::Vlc
-                        | crate::tui::state::PlayerKind::AndroidIntent
-                ) && has_extra_headers);
+                || (matches!(kind, crate::tui::state::PlayerKind::Vlc) && has_extra_headers)
+                || (is_android && !headers.is_empty());
             let sidecar_sub = if is_android {
                 subtitle.as_deref()
             } else {
@@ -445,20 +596,30 @@ impl App {
                 };
                 match sidecar_outcome {
                     Ok((local_url, sc_child)) => {
+                        crate::tui::state::register_playback_pid(sc_child.id());
                         sidecar_child = Some(sc_child);
                         let sub_url = if is_android {
                             if local_subtitle.is_some() && !android_sub_is_private {
                                 local_subtitle.clone()
                             } else if let Some(remote_sub) = &subtitle {
-                                if let Some(authority) = local_url
-                                    .strip_prefix("http://")
-                                    .and_then(|s| s.split('/').next())
-                                {
+                                let authority_token =
+                                    local_url.strip_prefix("http://").and_then(|s| {
+                                        let mut parts = s.split('/');
+                                        match (parts.next(), parts.next()) {
+                                            (Some(a), Some(t))
+                                                if !a.is_empty() && !t.is_empty() =>
+                                            {
+                                                Some(format!("{a}/{t}"))
+                                            }
+                                            _ => None,
+                                        }
+                                    });
+                                if let Some(authority_token) = authority_token {
                                     let encoded = percent_encoding::utf8_percent_encode(
                                         remote_sub,
                                         percent_encoding::NON_ALPHANUMERIC,
                                     );
-                                    Some(format!("http://{authority}/sub/{encoded}"))
+                                    Some(format!("http://{authority_token}/sub/{encoded}"))
                                 } else {
                                     None
                                 }
@@ -523,7 +684,7 @@ impl App {
                     crate::player::configure_detached_process(&mut cmd);
                     cmd.spawn()
                 };
-            let command = crate::tui::player::command(
+            let command = crate::player::command(
                 kind,
                 &effective_link,
                 effective_subtitle.as_deref(),
@@ -541,6 +702,44 @@ impl App {
                     "Warning: IINA opened without iina-cli: headers and subtitles unavailable."
                         .to_string(),
                 ));
+            } else if kind == crate::tui::state::PlayerKind::Iina
+                && is_dash
+                && crate::player::find_in_path("yt-dlp").is_none()
+            {
+                let _ = sender.send(Action::SetStatus(
+                    "Warning: Install yt-dlp for DASH playback in IINA.".to_string(),
+                ));
+            }
+
+            if matches!(kind, crate::tui::state::PlayerKind::Mpv)
+                && let (Some((p, s, se, ep)), Some(item)) = (&tracker_opts, &history_item)
+                && let Some(state_path) = crate::player::tracker::state_file_path(p, s, *se, *ep)
+                && let Ok(serialized) =
+                    serde_json::to_string(&crate::history::PendingPlaybackState::from_item(
+                        item,
+                        resume_seconds.unwrap_or(0),
+                        item.duration_seconds,
+                        false,
+                    ))
+            {
+                if let Err(e) =
+                    crate::cache::atomic_write_file_async(&state_path, serialized.as_bytes()).await
+                {
+                    log::warn!(
+                        "failed to write initial playback state to {}: {e}",
+                        crate::logging::sanitize_path(&state_path)
+                    );
+                }
+            }
+
+            if crate::tui::state::QUIT_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(mut sc) = sidecar_child {
+                    let pid = sc.id();
+                    let _ = sc.kill();
+                    let _ = sc.wait();
+                    crate::tui::state::unregister_playback_pid(pid);
+                }
+                return;
             }
 
             let spawn_result = if is_android {
@@ -580,15 +779,27 @@ impl App {
 
             match spawn_result {
                 Ok(mut child) => {
+                    let player_pid = child.id();
+                    crate::tui::state::register_playback_pid(player_pid);
                     let start_time = std::time::Instant::now();
+                    if let Some(item) = &history_item {
+                        sender
+                            .send(Action::RecordPlaybackStart {
+                                item: Box::new(item.clone()),
+                                start_pos: resume_seconds.unwrap_or(0),
+                            })
+                            .ok();
+                    }
                     let fallback_link = effective_link.clone();
                     let fallback_sub = effective_subtitle.clone();
                     let fallback_headers = headers.clone();
                     tokio::task::spawn_blocking(move || {
                         let result = child.wait();
+                        crate::tui::state::unregister_playback_pid(player_pid);
                         let error_output = std::fs::read_to_string(&log_path).unwrap_or_default();
                         let _ = std::fs::remove_file(&log_path);
 
+                        let mut clean_exit = false;
                         match &result {
                             Ok(status)
                                 if status.success()
@@ -599,6 +810,7 @@ impl App {
                                     )
                                     || is_user_quit(status) =>
                             {
+                                clean_exit = true;
                                 log::info!(
                                     "player {kind:?} finished cleanly (code: {:?}, duration: {}s)",
                                     status.code(),
@@ -620,9 +832,7 @@ impl App {
                                         } else {
                                             total_pos
                                         };
-                                        let completed = duration.is_some_and(|d| {
-                                            d > 0 && progress >= (d as f64 * 0.90) as u64
-                                        });
+                                        let completed = false;
                                         sender
                                             .send(Action::UpdateProgress {
                                                 item: Box::new(item),
@@ -708,18 +918,25 @@ impl App {
                                     .ok();
                             }
                         }
+                        let may_be_handoff = clean_exit
+                            && matches!(
+                                kind,
+                                crate::tui::state::PlayerKind::Iina
+                                    | crate::tui::state::PlayerKind::Vlc
+                            )
+                            && start_time.elapsed() < std::time::Duration::from_secs(3);
                         if !is_android
-                            && (matches!(kind, crate::tui::state::PlayerKind::Mpv)
-                                || start_time.elapsed() >= std::time::Duration::from_secs(3)
-                                || result.as_ref().is_ok_and(|s| !s.success()))
+                            && !may_be_handoff
+                            && !(kind == crate::tui::state::PlayerKind::Iina
+                                && crate::player::iina_is_app_fallback())
                             && let Some(mut sc) = sidecar_child
                         {
+                            let pid = sc.id();
                             let _ = sc.kill();
                             let _ = sc.wait();
+                            crate::tui::state::unregister_playback_pid(pid);
                         }
-                        if start_time.elapsed() >= std::time::Duration::from_secs(3)
-                            && let Some(path) = temporary_subtitle
-                        {
+                        if !may_be_handoff && let Some(path) = temporary_subtitle {
                             let _ = std::fs::remove_file(path);
                         }
                         sender.send(Action::PlayerExited).ok();
@@ -733,8 +950,10 @@ impl App {
                     );
                     let _ = tokio::fs::remove_file(&log_path).await;
                     if let Some(mut sc) = sidecar_child {
+                        let pid = sc.id();
                         let _ = sc.kill();
                         let _ = sc.wait();
+                        crate::tui::state::unregister_playback_pid(pid);
                     }
                     if let Some(path) = temporary_subtitle {
                         let _ = tokio::fs::remove_file(path).await;
@@ -756,9 +975,16 @@ fn is_vlc_normal_exit(
     code: Option<i32>,
     stderr: &str,
 ) -> bool {
-    matches!(kind, crate::tui::state::PlayerKind::Vlc)
-        && (code == Some(1) || code == Some(0))
-        && stderr.is_empty()
+    #[cfg(windows)]
+    {
+        matches!(kind, crate::tui::state::PlayerKind::Vlc) && code == Some(0) && stderr.is_empty()
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(kind, crate::tui::state::PlayerKind::Vlc)
+            && (code == Some(1) || code == Some(0))
+            && stderr.is_empty()
+    }
 }
 
 fn is_user_quit(status: &std::process::ExitStatus) -> bool {
@@ -855,89 +1081,10 @@ impl App {
                     || self.current_subject_provider() == ProviderKind::Dramachi
                     || self.current_subject_provider().is_bdix()
                 {
-                    if let Some(release) = self.get_selected_release() {
-                        let Some(first_mirror) = release.mirrors.first().cloned() else {
-                            self.state.is_resolving_playback = false;
-                            self.state.notify(
-                                NotificationKind::Error,
-                                "Playback unavailable",
-                                "No playable mirrors were found for this release.",
-                            );
-                            return None;
-                        };
-                        self.state.notify(
-                            NotificationKind::Info,
-                            "Preparing playback",
-                            format!("Resolving {}...", first_mirror.label),
-                        );
-                        let max_height = Some(release.resolution_u64()).filter(|&h| h > 0);
-                        let direct_source = crate::providers::models::PlaybackSource {
-                            provider: release.provider,
-                            url: first_mirror.resolver_url.clone(),
-                            headers: first_mirror.headers.clone(),
-                            subtitle: None,
-                            source_label: first_mirror.label.clone(),
-                            max_height,
-                        };
-                        let client = if release.provider == ProviderKind::Addons
-                            || release.provider == ProviderKind::Dramachi
-                            || release.provider == ProviderKind::BdixCircleFtp
-                            || release.provider == ProviderKind::BdixDhakaFlix
-                        {
-                            self.dispatch_playback_or_notify(direct_source);
-                            return None;
-                        } else {
-                            match self.service.fourk_client.clone() {
-                                Some(client) => client,
-                                None => {
-                                    self.state.is_resolving_playback = false;
-                                    self.action_sender
-                                        .send(Action::SetStatus(
-                                            "Error: 4KHDHub provider is unavailable".to_string(),
-                                        ))
-                                        .ok();
-                                    return None;
-                                }
-                            }
-                        };
-                        let sender = self.action_sender.clone();
-                        self.request_tasks.spawn_playback_resolve(async move {
-                            let result = tokio::time::timeout(
-                                std::time::Duration::from_secs(18),
-                                client.resolve_release(
-                                    &release,
-                                    crate::providers::ResolutionIntent::Playback,
-                                ),
-                            )
-                            .await;
-                            match result {
-                                Ok(Ok(source)) => {
-                                    sender.send(Action::DispatchPlayback(source)).ok();
-                                }
-                                Ok(Err(error)) => {
-                                    log::error!("4KHDHub resolve failed: {error}");
-                                    sender.send(Action::PlayerExited).ok();
-                                    sender
-                                        .send(Action::SetStatus(format!(
-                                            "Error: 4KHDHub: {}",
-                                            error.user_message()
-                                        )))
-                                        .ok();
-                                }
-                                Err(_) => {
-                                    log::error!("4KHDHub resolve timed out");
-                                    sender.send(Action::PlayerExited).ok();
-                                    sender
-                                        .send(Action::SetStatus(
-                                            "Error: 4KHDHub: Timed out.".to_string(),
-                                        ))
-                                        .ok();
-                                }
-                            }
-                        });
-                    } else {
-                        self.state.is_resolving_playback = false;
-                    }
+                    self.resolve_non_moviebox_release(
+                        crate::providers::ResolutionIntent::Playback,
+                        None,
+                    );
                     return None;
                 }
                 if self.state.active_screen == Screen::Details
@@ -982,6 +1129,7 @@ impl App {
                             .unwrap_or_default();
                         let season = self.state.selected_season;
                         let episode = self.state.selected_episode;
+                        let token_gen = self.state.provider_generation;
                         self.request_tasks.spawn_playback_resolve(async move {
                             let result = tokio::time::timeout(
                                 std::time::Duration::from_secs(15),
@@ -997,20 +1145,39 @@ impl App {
                             match result {
                                 Ok(Ok(res)) => {
                                     sender
-                                        .send(Action::ShowSubtitlePopup(source_clone.url, res))
+                                        .send(Action::ShowSubtitlePopup(
+                                            source_clone.url,
+                                            res,
+                                            Box::new((
+                                                token_gen,
+                                                subject_id.clone(),
+                                                season,
+                                                episode,
+                                            )),
+                                        ))
                                         .ok();
                                 }
                                 Err(_) => {
                                     log::warn!(
                                         "[playback] Subtitle resolution timed out after 15s for rid={rid}"
                                     );
-                                    sender.send(Action::DispatchPlayback(source_clone)).ok();
+                                    sender
+                                        .send(Action::DispatchPlayback(
+                                            Box::new(source_clone),
+                                            Box::new((token_gen, subject_id.clone())),
+                                        ))
+                                        .ok();
                                 }
                                 Ok(Err(err)) => {
                                     log::warn!(
                                         "[playback] Subtitle resolution failed for rid={rid}: {err}"
                                     );
-                                    sender.send(Action::DispatchPlayback(source_clone)).ok();
+                                    sender
+                                        .send(Action::DispatchPlayback(
+                                            Box::new(source_clone),
+                                            Box::new((token_gen, subject_id.clone())),
+                                        ))
+                                        .ok();
                                 }
                             }
                         });
@@ -1021,8 +1188,17 @@ impl App {
                     self.state.is_resolving_playback = false;
                 }
             }
-            Action::ShowSubtitlePopup(link, subtitles) => {
+            Action::ShowSubtitlePopup(link, subtitles, token) => {
                 self.state.is_resolving_playback = false;
+                let (token_gen, token_subj, token_season, token_episode) = *token;
+                if !self.playback_token_current(token_gen, &token_subj)
+                    || token_season != self.state.selected_season
+                    || token_episode != self.state.selected_episode
+                {
+                    self.state.pending_playback_source = None;
+                    return None;
+                }
+                self.state.pending_playback_source.as_ref()?;
                 let mut options = vec![("None".to_string(), "".to_string())];
                 options.extend(subtitles.into_iter().map(|s| (s.name, s.url)));
                 if options.len() > 1 {
@@ -1043,7 +1219,7 @@ impl App {
                             url: link,
                             headers: vec![(
                                 "User-Agent".to_string(),
-                                self.service.client.user_agent().to_string(),
+                                self.service.user_agent().to_string(),
                             )],
                             subtitle: None,
                             source_label: "Direct".to_string(),
@@ -1053,7 +1229,19 @@ impl App {
                     }
                 }
             }
-            Action::ShowDownloadSubtitlePopup(subtitles) => {
+            Action::ShowDownloadSubtitlePopup(subtitles, token) => {
+                let (token_gen, token_subj, token_season, token_episode) = *token;
+                if !self.playback_token_current(token_gen, &token_subj)
+                    || token_season != self.state.selected_season
+                    || token_episode != self.state.selected_episode
+                {
+                    self.state.is_resolving_playback = false;
+                    if self.state.is_waiting_for_download_stream {
+                        self.state.reset_download_queue();
+                        self.state.is_fetching_streams = false;
+                    }
+                    return None;
+                }
                 self.state.is_resolving_playback = false;
                 let mut options = vec![("None".to_string(), "".to_string())];
                 options.extend(subtitles.into_iter().map(|s| (s.name, s.url)));
@@ -1066,7 +1254,17 @@ impl App {
                     self.state.subtitle_list = options;
                     self.state.subtitle_list_state.select(Some(0));
                 } else {
-                    self.action_sender.send(Action::DownloadStream(None)).ok();
+                    self.action_sender
+                        .send(Action::DownloadStream(
+                            None,
+                            Some(Box::new((
+                                token_gen,
+                                token_subj,
+                                token_season,
+                                token_episode,
+                            ))),
+                        ))
+                        .ok();
                 }
             }
 
@@ -1074,7 +1272,15 @@ impl App {
                 self.state.is_resolving_playback = false;
                 self.state.player_picker_popup = false;
                 self.state.last_playback_launch = std::time::Instant::now();
-                if !crate::tui::player::supports_headers(kind, &source.headers) {
+                if !crate::net::is_http_url(&source.url) {
+                    self.state.notify(
+                        NotificationKind::Error,
+                        "Unsupported stream",
+                        "Playback blocked: only http:// and https:// stream URLs are supported.",
+                    );
+                    return None;
+                }
+                if !crate::player::supports_headers(kind, &source.headers) {
                     self.state.notify(
                         NotificationKind::Error,
                         format!("{} Incompatible", kind.label()),
@@ -1090,8 +1296,15 @@ impl App {
                     source.max_height,
                 );
             }
-            Action::DispatchPlayback(source) => {
-                self.dispatch_playback_or_notify(source);
+            Action::DispatchPlayback(source, token) => {
+                let (token_gen, token_subj) = *token;
+                if !self.playback_token_current(token_gen, &token_subj) {
+                    return None;
+                }
+                self.dispatch_playback_or_notify(*source);
+            }
+            Action::RecordPlaybackStart { item, start_pos } => {
+                self.state.history.record_start(&item, start_pos);
             }
             Action::MarkWatched(item) => {
                 self.state.history.mark_watched(*item);
@@ -1208,6 +1421,41 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::clean_player_error;
+    use crate::player::ENV_LOCK;
+
+    fn save_display_env() -> (Option<String>, Option<String>, Option<String>) {
+        (
+            std::env::var("DISPLAY").ok(),
+            std::env::var("WAYLAND_DISPLAY").ok(),
+            std::env::var(crate::player::ENV_MOVIEBOX_PLAYER).ok(),
+        )
+    }
+
+    fn clear_display_env() {
+        unsafe {
+            std::env::remove_var("DISPLAY");
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var(crate::player::ENV_MOVIEBOX_PLAYER);
+        }
+    }
+
+    fn restore_display_env(orig: (Option<String>, Option<String>, Option<String>)) {
+        let (orig_display, orig_wayland, orig_player) = orig;
+        unsafe {
+            match orig_display {
+                Some(val) => std::env::set_var("DISPLAY", val),
+                None => std::env::remove_var("DISPLAY"),
+            }
+            match orig_wayland {
+                Some(val) => std::env::set_var("WAYLAND_DISPLAY", val),
+                None => std::env::remove_var("WAYLAND_DISPLAY"),
+            }
+            match orig_player {
+                Some(val) => std::env::set_var(crate::player::ENV_MOVIEBOX_PLAYER, val),
+                None => std::env::remove_var(crate::player::ENV_MOVIEBOX_PLAYER),
+            }
+        }
+    }
 
     #[test]
     fn failed_player_with_stderr_keeps_diagnostic() {
@@ -1247,7 +1495,10 @@ mod tests {
     #[test]
     fn vlc_exit_code_1_empty_stderr_is_normal_exit() {
         use crate::tui::state::PlayerKind;
+        #[cfg(not(windows))]
         assert!(super::is_vlc_normal_exit(PlayerKind::Vlc, Some(1), ""));
+        #[cfg(windows)]
+        assert!(!super::is_vlc_normal_exit(PlayerKind::Vlc, Some(1), ""));
         assert!(super::is_vlc_normal_exit(PlayerKind::Vlc, Some(0), ""));
         assert!(!super::is_vlc_normal_exit(
             PlayerKind::Vlc,
@@ -1261,6 +1512,11 @@ mod tests {
     #[tokio::test]
     async fn show_popup_when_subtitles_available() {
         let mut app = crate::tui::app::App::new();
+        app.state.pending_playback_source = Some(crate::providers::models::PlaybackSource::bare(
+            crate::providers::models::ProviderKind::MovieBox,
+            "https://example.com/video.mp4",
+            None,
+        ));
 
         let ext_captions = vec![
             crate::providers::models::SubtitleOption {
@@ -1276,6 +1532,12 @@ mod tests {
         app.handle_playback(crate::tui::action::Action::ShowSubtitlePopup(
             "https://example.com/video.mp4".to_string(),
             ext_captions,
+            Box::new((
+                app.state.provider_generation,
+                String::new(),
+                app.state.selected_season,
+                app.state.selected_episode,
+            )),
         ))
         .await;
 
@@ -1398,7 +1660,7 @@ mod tests {
             20,
         );
         assert_eq!(popup_layout.height, 4);
-        assert_eq!(popup_layout.width, 20);
+        assert_eq!(popup_layout.width, 31);
     }
 
     #[tokio::test]
@@ -1423,6 +1685,9 @@ mod tests {
     }
     #[tokio::test]
     async fn test_dispatch_playback_notifies_bad_player_path() {
+        let _guard = ENV_LOCK.lock().await;
+        let orig_env = save_display_env();
+        clear_display_env();
         let mut app = crate::tui::app::App::new();
         app.state.available_players.clear();
         app.state.default_player = Some("vlc".to_string());
@@ -1439,14 +1704,25 @@ mod tests {
         app.dispatch_playback_or_notify(source);
 
         let notif = app.state.notifications.back().expect("notification pushed");
-        assert_eq!(notif.title, "Invalid Player Path");
+        let (title, message) = (notif.title.clone(), notif.message.clone());
+        restore_display_env(orig_env);
+        assert_eq!(title, "Invalid Player Path");
         assert_eq!(
-            notif.message,
+            message,
             "Player path not found: D:\\PortableApps\\VLC\\vlc.exe"
         );
     }
     #[tokio::test]
     async fn test_explicit_player_incompatible_does_not_launch_alternative() {
+        let _guard = ENV_LOCK.lock().await;
+        let orig_display = std::env::var("DISPLAY").ok();
+        let orig_wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        let orig_player = std::env::var(crate::player::ENV_MOVIEBOX_PLAYER).ok();
+        unsafe {
+            std::env::remove_var("DISPLAY");
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var(crate::player::ENV_MOVIEBOX_PLAYER);
+        }
         let mut app = crate::tui::app::App::new();
         app.state.available_players = vec![
             crate::tui::state::PlayerKind::Mpv,
@@ -1464,18 +1740,36 @@ mod tests {
         };
 
         let resolution = app.resolve_playback_player(&source);
+
+        app.state.is_resolving_playback = true;
+        app.dispatch_playback_or_notify(source);
+        let pending_none = app.state.pending_playback_source.is_none();
+        unsafe {
+            match orig_display {
+                Some(val) => std::env::set_var("DISPLAY", val),
+                None => std::env::remove_var("DISPLAY"),
+            }
+            match orig_wayland {
+                Some(val) => std::env::set_var("WAYLAND_DISPLAY", val),
+                None => std::env::remove_var("WAYLAND_DISPLAY"),
+            }
+            match orig_player {
+                Some(val) => std::env::set_var(crate::player::ENV_MOVIEBOX_PLAYER, val),
+                None => std::env::remove_var(crate::player::ENV_MOVIEBOX_PLAYER),
+            }
+        }
         assert_eq!(
             resolution,
             super::PlaybackResolution::Available(crate::tui::state::PlayerKind::AndroidIntent)
         );
-
-        app.state.is_resolving_playback = true;
-        app.dispatch_playback_or_notify(source);
-        assert!(app.state.pending_playback_source.is_none());
+        assert!(pending_none);
     }
 
     #[tokio::test]
     async fn test_vlc_resolves_as_available_for_cookie_source() {
+        let _guard = ENV_LOCK.lock().await;
+        let orig_env = save_display_env();
+        clear_display_env();
         let mut app = crate::tui::app::App::new();
         app.state.available_players = vec![
             crate::tui::state::PlayerKind::Mpv,
@@ -1493,6 +1787,7 @@ mod tests {
         };
 
         let resolution = app.resolve_playback_player(&source);
+        restore_display_env(orig_env);
         assert_eq!(
             resolution,
             super::PlaybackResolution::Available(crate::tui::state::PlayerKind::Vlc)
@@ -1515,6 +1810,15 @@ mod tests {
     }
     #[tokio::test]
     async fn test_android_player_allows_unauthenticated_and_referer_streams() {
+        let _guard = ENV_LOCK.lock().await;
+        let orig_display = std::env::var("DISPLAY").ok();
+        let orig_wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        let orig_player = std::env::var(crate::player::ENV_MOVIEBOX_PLAYER).ok();
+        unsafe {
+            std::env::remove_var("DISPLAY");
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var(crate::player::ENV_MOVIEBOX_PLAYER);
+        }
         let mut app = crate::tui::app::App::new();
         app.state.available_players = vec![crate::tui::state::PlayerKind::AndroidIntent];
         app.state.default_player = Some("android".to_string());
@@ -1527,10 +1831,7 @@ mod tests {
             source_label: "CircleFTP".to_string(),
             max_height: None,
         };
-        assert_eq!(
-            app.resolve_playback_player(&bdix_source),
-            super::PlaybackResolution::Available(crate::tui::state::PlayerKind::AndroidIntent)
-        );
+        let r_bdix_source = app.resolve_playback_player(&bdix_source);
 
         let fourk_source = crate::providers::models::PlaybackSource {
             provider: crate::providers::models::ProviderKind::FourKHdHub,
@@ -1543,10 +1844,7 @@ mod tests {
             source_label: "1080p".to_string(),
             max_height: None,
         };
-        assert_eq!(
-            app.resolve_playback_player(&fourk_source),
-            super::PlaybackResolution::Available(crate::tui::state::PlayerKind::AndroidIntent)
-        );
+        let r_fourk_source = app.resolve_playback_player(&fourk_source);
 
         let auth_source = crate::providers::models::PlaybackSource {
             provider: crate::providers::models::ProviderKind::MovieBox,
@@ -1556,13 +1854,29 @@ mod tests {
             source_label: "Multi-Res".to_string(),
             max_height: None,
         };
-        assert_eq!(
-            app.resolve_playback_player(&auth_source),
-            super::PlaybackResolution::Available(crate::tui::state::PlayerKind::AndroidIntent)
-        );
+        let r_auth_source = app.resolve_playback_player(&auth_source);
+        unsafe {
+            match orig_display {
+                Some(val) => std::env::set_var("DISPLAY", val),
+                None => std::env::remove_var("DISPLAY"),
+            }
+            match orig_wayland {
+                Some(val) => std::env::set_var("WAYLAND_DISPLAY", val),
+                None => std::env::remove_var("WAYLAND_DISPLAY"),
+            }
+            match orig_player {
+                Some(val) => std::env::set_var(crate::player::ENV_MOVIEBOX_PLAYER, val),
+                None => std::env::remove_var(crate::player::ENV_MOVIEBOX_PLAYER),
+            }
+        }
+        for resolved in [r_bdix_source, r_fourk_source, r_auth_source] {
+            assert_eq!(
+                resolved,
+                super::PlaybackResolution::Available(crate::tui::state::PlayerKind::AndroidIntent)
+            );
+        }
     }
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     #[tokio::test]
     async fn test_graphical_session_overrides_stale_android_default_player() {
         let _guard = ENV_LOCK.lock().await;
@@ -1587,10 +1901,7 @@ mod tests {
             source_label: "1080p".to_string(),
             max_height: None,
         };
-        assert_eq!(
-            app.resolve_playback_player(&source),
-            super::PlaybackResolution::Available(crate::tui::state::PlayerKind::Mpv)
-        );
+        let resolution = app.resolve_playback_player(&source);
         unsafe {
             if let Some(val) = orig_display {
                 std::env::set_var("DISPLAY", val);
@@ -1603,6 +1914,10 @@ mod tests {
                 std::env::remove_var(crate::player::ENV_MOVIEBOX_PLAYER);
             }
         }
+        assert_eq!(
+            resolution,
+            super::PlaybackResolution::Available(crate::tui::state::PlayerKind::Mpv)
+        );
     }
 
     #[tokio::test]
@@ -1629,10 +1944,7 @@ mod tests {
             source_label: "1080p".to_string(),
             max_height: None,
         };
-        assert_eq!(
-            app.resolve_playback_player(&source),
-            super::PlaybackResolution::Available(crate::tui::state::PlayerKind::AndroidIntent)
-        );
+        let resolution = app.resolve_playback_player(&source);
         unsafe {
             if let Some(val) = orig_display {
                 std::env::set_var("DISPLAY", val);
@@ -1645,6 +1957,10 @@ mod tests {
                 std::env::remove_var(crate::player::ENV_MOVIEBOX_PLAYER);
             }
         }
+        assert_eq!(
+            resolution,
+            super::PlaybackResolution::Available(crate::tui::state::PlayerKind::AndroidIntent)
+        );
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ pub struct Config {
     pub last_update_check: u64,
     pub active_mode: String,
     pub active_provider: ProviderKind,
+    #[serde(alias = "theme")]
     pub active_theme: String,
     pub moviebox_enabled: bool,
     pub fourkhdhub_enabled: bool,
@@ -107,8 +108,7 @@ fn directory_override(select: fn(&DirectoryOverrides) -> &Option<PathBuf>) -> Op
 pub const TERMUX_PREFIX_USR: &str = "/data/data/com.termux/files/usr";
 
 pub fn is_termux_environment() -> bool {
-    cfg!(target_os = "android")
-        || std::env::var("TERMUX_VERSION").is_ok()
+    std::env::var("TERMUX_VERSION").is_ok()
         || std::env::var("PREFIX").is_ok_and(|p| p.contains("com.termux"))
         || std::path::Path::new(TERMUX_PREFIX_USR).exists()
 }
@@ -123,20 +123,16 @@ pub fn config_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("MOVIEBOX_CONFIG_DIR") {
         return Some(PathBuf::from(dir));
     }
-    if let Some(dir) = dirs::config_dir() {
-        return Some(dir.join(APP_NAME));
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let p = PathBuf::from(xdg);
-        if !p.as_os_str().is_empty() {
-            return Some(p.join(APP_NAME));
-        }
-    }
-    if let Ok(prefix) = std::env::var("PREFIX") {
+    if is_termux_environment()
+        && let Ok(prefix) = std::env::var("PREFIX")
+    {
         let p = PathBuf::from(prefix).join("etc").join(APP_NAME);
         if p.exists() {
             return Some(p);
         }
+    }
+    if let Some(dir) = dirs::config_dir() {
+        return Some(dir.join(APP_NAME));
     }
     if let Some(dir) = dirs::home_dir().map(|h| h.join(".config").join(APP_NAME)) {
         return Some(dir);
@@ -159,20 +155,16 @@ pub fn data_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("MOVIEBOX_DATA_DIR") {
         return Some(PathBuf::from(dir));
     }
-    if let Some(dir) = dirs::data_dir() {
-        return Some(dir.join(APP_NAME));
-    }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let p = PathBuf::from(xdg);
-        if !p.as_os_str().is_empty() {
-            return Some(p.join(APP_NAME));
-        }
-    }
-    if let Ok(prefix) = std::env::var("PREFIX") {
+    if is_termux_environment()
+        && let Ok(prefix) = std::env::var("PREFIX")
+    {
         let p = PathBuf::from(prefix).join("var").join("lib").join(APP_NAME);
         if p.exists() {
             return Some(p);
         }
+    }
+    if let Some(dir) = dirs::data_dir() {
+        return Some(dir.join(APP_NAME));
     }
     if let Some(dir) = dirs::home_dir().map(|h| h.join(".local").join("share").join(APP_NAME)) {
         return Some(dir);
@@ -195,16 +187,9 @@ pub fn cache_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("MOVIEBOX_CACHE_DIR") {
         return PathBuf::from(dir);
     }
-    if let Some(dir) = dirs::cache_dir() {
-        return dir.join(APP_NAME);
-    }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        let p = PathBuf::from(xdg);
-        if !p.as_os_str().is_empty() {
-            return p.join(APP_NAME);
-        }
-    }
-    if let Ok(prefix) = std::env::var("PREFIX") {
+    if is_termux_environment()
+        && let Ok(prefix) = std::env::var("PREFIX")
+    {
         let p = PathBuf::from(prefix)
             .join("var")
             .join("cache")
@@ -213,12 +198,21 @@ pub fn cache_dir() -> PathBuf {
             return p;
         }
     }
+    if let Some(dir) = dirs::cache_dir() {
+        return dir.join(APP_NAME);
+    }
     dirs::home_dir()
         .map(|h| h.join(".cache").join(APP_NAME))
         .unwrap_or_else(|| std::env::temp_dir().join(APP_NAME))
 }
 
 pub fn logs_dir() -> PathBuf {
+    if let Some(sandbox) = TEST_SANDBOX_DIR.as_ref() {
+        return sandbox.join("data").join(APP_NAME).join("logs");
+    }
+    if let Ok(dir) = std::env::var("MOVIEBOX_DATA_DIR") {
+        return PathBuf::from(dir).join("logs");
+    }
     #[cfg(target_os = "windows")]
     {
         if let Some(dir) = dirs::data_local_dir() {
@@ -277,28 +271,59 @@ pub fn load() -> Config {
         return Config::default();
     };
     if path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            let mut val: serde_json::Value = match serde_json::from_str(&content) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::warn!("config invalid JSON: {e}; resetting");
-                    serde_json::Value::default()
-                }
-            };
-            let old_bdix = val
-                .get("bdix_enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if let Some(obj) = val.as_object_mut() {
-                obj.remove("bdix_enabled");
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!(
+                    "failed to read config from {}; using defaults: {e}",
+                    crate::logging::sanitize_path(&path)
+                );
+                return Config::default();
             }
-            if let Ok(mut config) = serde_json::from_value::<Config>(val) {
-                if old_bdix {
-                    config.bdix_circleftp_enabled = true;
-                    config.bdix_dhakaflix_enabled = true;
-                }
-                return config;
+        };
+        let mut val: serde_json::Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("config invalid JSON: {e}; resetting");
+                rotate_corrupt_file(&path, "config");
+                return Config::default();
             }
+        };
+        let old_bdix = val
+            .get("bdix_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("bdix_enabled");
+            if !obj.contains_key("active_theme")
+                && let Some(theme_val) = obj.remove("theme")
+            {
+                obj.insert("active_theme".to_string(), theme_val);
+            }
+        }
+        let mut merged = serde_json::to_value(Config::default()).unwrap_or_default();
+        if let Some(obj) = val.as_object() {
+            for (key, value) in obj {
+                let mut trial = merged.clone();
+                if let Some(trial_obj) = trial.as_object_mut() {
+                    trial_obj.insert(key.clone(), value.clone());
+                }
+                if serde_json::from_value::<Config>(trial.clone()).is_ok() {
+                    merged = trial;
+                } else {
+                    log::warn!("ignoring invalid config field '{key}'");
+                }
+            }
+        } else {
+            rotate_corrupt_file(&path, "config");
+            return Config::default();
+        }
+        if let Ok(mut config) = serde_json::from_value::<Config>(merged) {
+            if old_bdix {
+                config.bdix_circleftp_enabled = true;
+                config.bdix_dhakaflix_enabled = true;
+            }
+            return config;
         }
         rotate_corrupt_file(&path, "config");
     }
@@ -358,21 +383,28 @@ pub fn load_addons() -> Vec<InstalledAddon> {
     list
 }
 
+pub(crate) fn write_json_atomic<T: serde::Serialize + ?Sized>(
+    path: &std::path::Path,
+    value: &T,
+    pretty: bool,
+    what: &str,
+) {
+    let result = if pretty {
+        serde_json::to_string_pretty(value)
+    } else {
+        serde_json::to_string(value)
+    };
+    let Ok(json) = result else { return };
+    if let Err(error) = crate::cache::atomic_write_file(path, json.as_bytes()) {
+        log::warn!("failed to {what}: {error}");
+    }
+}
+
 pub fn save_addons(addons: &[InstalledAddon]) {
     let Some(path) = addons_path() else {
         return;
     };
-    if let Some(app_dir) = path.parent()
-        && std::fs::create_dir_all(app_dir).is_err()
-    {
-        return;
-    }
-    let Ok(json) = serde_json::to_string_pretty(addons) else {
-        return;
-    };
-    if let Err(error) = crate::cache::atomic_write_file(&path, json.as_bytes()) {
-        log::warn!("failed to write addons config: {error}");
-    }
+    write_json_atomic(&path, addons, true, "write addons config");
 }
 
 /// Loads the Live TV playlist sources stored in `tv_config.json`: a JSON array of remote
@@ -443,6 +475,55 @@ mod tests {
         let json = serde_json::to_string(&config).expect("serialize");
         let deserialized: Config = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(deserialized.active_mode, config.active_mode);
+
+        let aliased: Config =
+            serde_json::from_str(r#"{"theme":"dracula"}"#).expect("alias deserialize");
+        assert_eq!(aliased.active_theme, "dracula");
+    }
+
+    #[tokio::test]
+    async fn load_salvages_valid_fields_and_theme_alias() {
+        let _guard = crate::player::ENV_LOCK.lock().await;
+        let path = config_path().expect("config path in test sandbox");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(
+            &path,
+            r#"{"theme":"dracula","active_provider":12345,"auto_update":false}"#,
+        )
+        .unwrap();
+        let config = load();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(config.active_theme, "dracula");
+        assert!(!config.auto_update);
+
+        std::fs::write(&path, "[]").unwrap();
+        let config = load();
+        let rotated = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.corrupt.")
+            });
+        let _ = std::fs::remove_file(&path);
+        if let Some(parent) = path.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("config.corrupt.")
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+        assert!(rotated);
+        assert_eq!(config.active_theme, Config::default().active_theme);
     }
 
     #[test]

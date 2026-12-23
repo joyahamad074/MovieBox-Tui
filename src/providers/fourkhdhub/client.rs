@@ -18,42 +18,6 @@ pub enum FourKHdHubError {
     #[error("no playable mirrors: {0}")]
     NoPlayableMirror(String),
 }
-impl FourKHdHubError {
-    pub fn user_message(&self) -> &'static str {
-        match self {
-            Self::Network(err) => {
-                if err.is_timeout() {
-                    "4KHDHub timed out."
-                } else if let Some(status) = err.status() {
-                    match status.as_u16() {
-                        403 => "4KHDHub blocked (HTTP 403).",
-                        404 => "4KHDHub page not found (HTTP 404).",
-                        429 => "4KHDHub rate limited (HTTP 429).",
-                        500..=599 => "4KHDHub server error.",
-                        _ => "Cannot reach 4KHDHub.",
-                    }
-                } else {
-                    "Cannot reach 4KHDHub."
-                }
-            }
-            Self::InvalidUrl(_) => "Invalid 4KHDHub URL.",
-            Self::Parse(_) => "4KHDHub parse error.",
-            Self::NoPlayableMirror(reason) => {
-                let lower = reason.to_ascii_lowercase();
-                if lower.contains("timed out") || lower.contains("timeout") {
-                    "4KHDHub mirror probe timed out."
-                } else if lower.contains("quota") {
-                    "4KHDHub mirror quota exceeded."
-                } else if lower.contains("expired") {
-                    "4KHDHub mirror link expired."
-                } else {
-                    "No working 4KHDHub mirrors found."
-                }
-            }
-        }
-    }
-}
-
 type PageCache = std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant, String)>>>;
 
 #[derive(Clone)]
@@ -81,17 +45,6 @@ impl FourKHdHubClient {
             base_url,
             page_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
-    }
-
-    pub async fn health_check(&self) -> Result<(), FourKHdHubError> {
-        let response = self.client.get(self.base_url.clone()).send().await?;
-        if !response.status().is_success() {
-            return Err(FourKHdHubError::Parse(format!(
-                "health check returned {}",
-                response.status()
-            )));
-        }
-        Ok(())
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<CatalogItem>, FourKHdHubError> {
@@ -146,7 +99,7 @@ impl FourKHdHubClient {
         let referer = self.base_url.as_str().trim_end_matches('/').to_string();
         use futures::StreamExt;
         let mut resolve_tasks = futures::stream::FuturesUnordered::new();
-        for mirror in &release.mirrors {
+        for mirror in release.mirrors.iter().take(12) {
             let client = self.client.clone();
             let mirror_url = mirror.resolver_url.clone();
             let mirror_label = mirror.label.clone();
@@ -225,7 +178,7 @@ impl FourKHdHubClient {
                     if let Ok((is_seekable, resolved_score, playable_url, label, headers)) =
                         preflight_res
                     {
-                        if is_seekable && resolved_score <= 1 {
+                        if is_seekable && resolved_score == 0 {
                             log::info!(
                                 "4KHDHub seekable mirror playable: {label} ({})",
                                 crate::logging::sanitize_url(&playable_url)
@@ -314,18 +267,11 @@ impl FourKHdHubClient {
                 || content_type.contains("application/zip")
                 || content_type.contains("text/plain")
             {
-                let body_bytes = response.bytes().await.unwrap_or_default();
+                let body_bytes = crate::net::read_capped(response, 64 * 1024)
+                    .await
+                    .unwrap_or_default();
                 let body_lower = String::from_utf8_lossy(&body_bytes).to_ascii_lowercase();
-                if body_lower.contains("failed to extract link")
-                    || body_lower.contains("token expired")
-                    || body_lower.contains("file not found")
-                    || body_lower.contains("404 not found")
-                    || body_lower.contains("link has expired")
-                    || body_lower.contains("expired")
-                    || body_lower.contains("access denied")
-                    || body_lower.contains("downloadquotaexceeded")
-                    || body_lower.contains("generate link again")
-                {
+                if body_reports_expired(&body_lower) {
                     return Err(FourKHdHubError::NoPlayableMirror(
                         "upstream mirror reported expired file link".into(),
                     ));
@@ -363,18 +309,12 @@ impl FourKHdHubClient {
                     || wrapped_type.contains("application/zip")
                     || wrapped_type.contains("text/plain")
                 {
-                    let wrapped_bytes = wrapped_response.bytes().await.unwrap_or_default();
+                    let wrapped_bytes = crate::net::read_capped(wrapped_response, 64 * 1024)
+                        .await
+                        .unwrap_or_default();
                     let wrapped_lower =
                         String::from_utf8_lossy(&wrapped_bytes).to_ascii_lowercase();
-                    if wrapped_lower.contains("failed to extract link")
-                        || wrapped_lower.contains("token expired")
-                        || wrapped_lower.contains("file not found")
-                        || wrapped_lower.contains("404 not found")
-                        || wrapped_lower.contains("expired")
-                        || wrapped_lower.contains("access denied")
-                        || wrapped_lower.contains("downloadquotaexceeded")
-                        || wrapped_lower.contains("generate link again")
-                    {
+                    if body_reports_expired(&wrapped_lower) {
                         return Err(FourKHdHubError::NoPlayableMirror(
                             "upstream mirror reported expired file link".into(),
                         ));
@@ -396,7 +336,9 @@ impl FourKHdHubClient {
 
     async fn fetch_text(&self, url: Url) -> Result<String, FourKHdHubError> {
         let response = self.client.get(url).send().await?.error_for_status()?;
-        Ok(response.text().await?)
+        crate::net::read_capped_text(response, 8 * 1024 * 1024)
+            .await
+            .map_err(FourKHdHubError::Parse)
     }
 
     fn provider_url(&self, id: &str) -> Result<Url, FourKHdHubError> {
@@ -411,14 +353,44 @@ impl FourKHdHubClient {
     }
 }
 
+fn body_reports_expired(body_lower: &str) -> bool {
+    [
+        "failed to extract link",
+        "token expired",
+        "file not found",
+        "404 not found",
+        "link has expired",
+        "expired",
+        "access denied",
+        "downloadquotaexceeded",
+        "generate link again",
+    ]
+    .iter()
+    .any(|p| body_lower.contains(p))
+}
+
 fn build_client() -> reqwest::Client {
-    crate::net::http_client_builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .user_agent(BROWSER_UA)
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .unwrap_or_default()
+    crate::net::build_http_client(|| {
+        crate::net::http_client_builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .user_agent(BROWSER_UA)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("too many redirects")
+                } else if !crate::proxy::is_safe_proxy_url(attempt.url().as_str())
+                    || (attempt.url().scheme() == "http"
+                        && attempt
+                            .previous()
+                            .last()
+                            .is_some_and(|u| u.scheme() == "https"))
+                {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
+    })
 }
 
 #[cfg(test)]

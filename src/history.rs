@@ -107,11 +107,6 @@ impl WatchHistoryItem {
         ("━".repeat(filled), "─".repeat(empty))
     }
 
-    pub fn progress_bar(&self, width: usize) -> String {
-        let (filled, empty) = self.progress_bar_parts(width);
-        format!("{filled}{empty}")
-    }
-
     pub fn formatted_progress(&self) -> String {
         let pos = crate::tui::text::format_duration(self.progress_seconds);
         if let Some(dur) = self.duration_seconds {
@@ -176,8 +171,16 @@ impl WatchHistoryItem {
             cover_url: self.cover_url.clone(),
             season: self.season,
             episode: self.episode.max(1),
-            provider: crate::models::ProviderKind::parse(&self.provider)
-                .unwrap_or(crate::models::ProviderKind::MovieBox),
+            provider: match crate::models::ProviderKind::parse(&self.provider) {
+                Some(p) => p,
+                None => {
+                    log::warn!(
+                        "unknown stored provider '{}' in watch history; using MovieBox",
+                        self.provider
+                    );
+                    crate::models::ProviderKind::MovieBox
+                }
+            },
         }
     }
 }
@@ -242,17 +245,36 @@ pub struct HistoryManager {
 
 impl HistoryManager {
     pub fn new() -> Self {
-        let mut history = if let Some(path) = crate::config::history_path() {
+        let path = crate::config::history_path();
+        Self::load_from_path(path.as_deref())
+    }
+
+    pub fn new_deferred() -> Self {
+        let path = crate::config::history_path();
+        Self::load_from_path_inner(path.as_deref(), false)
+    }
+
+    pub fn load_from_path(path: Option<&std::path::Path>) -> Self {
+        Self::load_from_path_inner(path, true)
+    }
+
+    fn load_from_path_inner(path: Option<&std::path::Path>, reconcile: bool) -> Self {
+        let mut history = if let Some(path) = path {
             if path.exists() {
-                if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(content) = fs::read_to_string(path) {
                     if let Ok(mut hist) = serde_json::from_str::<Self>(&content) {
                         hist.hydrate_watched_index();
                         hist
                     } else {
-                        crate::config::rotate_corrupt_file(&path, "watch history");
+                        crate::config::rotate_corrupt_file(path, "watch history");
                         Self::default()
                     }
                 } else {
+                    log::warn!(
+                        "failed to read watch history from {}; rotating it aside and starting empty",
+                        crate::logging::sanitize_path(path)
+                    );
+                    crate::config::rotate_corrupt_file(path, "watch history");
                     Self::default()
                 }
             } else {
@@ -262,18 +284,20 @@ impl HistoryManager {
             Self::default()
         };
 
-        history.reconcile_pending_playback_states();
+        if reconcile {
+            history.reconcile_pending_playback_states();
+        }
         history
     }
 
     pub fn save(&self) {
         if let Some(path) = crate::config::history_path() {
-            if let Ok(content) = serde_json::to_string(self) {
-                if let Err(error) = crate::cache::atomic_write_file(&path, content.as_bytes()) {
-                    log::warn!("failed to save watch history: {error}");
-                }
-            }
+            self.save_to_path(&path);
         }
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) {
+        crate::config::write_json_atomic(path, self, false, "save watch history");
     }
 
     fn same_provider(a: &str, b: &str) -> bool {
@@ -315,6 +339,34 @@ impl HistoryManager {
             }
         }
         self.consolidate_recent();
+        self.prune_watched();
+    }
+
+    fn prune_watched(&mut self) {
+        const MAX_WATCHED: usize = 2000;
+        if self.watched.len() <= MAX_WATCHED {
+            return;
+        }
+        let prefixes: Vec<String> = self
+            .recent
+            .iter()
+            .map(|i| {
+                let k = Self::key(&i.provider, &i.subject_id, 0, 0);
+                k.trim_end_matches("::0::0").to_string()
+            })
+            .collect();
+        self.watched.retain(|k| {
+            prefixes
+                .iter()
+                .any(|p| k.starts_with(p.as_str()) && k[p.len()..].starts_with("::"))
+        });
+        if self.watched.len() > MAX_WATCHED {
+            let excess = self.watched.len() - MAX_WATCHED;
+            let drop: Vec<String> = self.watched.iter().take(excess).cloned().collect();
+            for k in drop {
+                self.watched.remove(&k);
+            }
+        }
     }
 
     fn consolidate_recent(&mut self) {
@@ -410,6 +462,7 @@ impl HistoryManager {
             let excess = self.recent.len() - 100;
             self.recent.drain(0..excess);
         }
+        self.prune_watched();
         self.save();
     }
 
@@ -441,6 +494,7 @@ impl HistoryManager {
             }
             if existing.season == item.season
                 && existing.episode == item.episode
+                && existing.completed == completed
                 && existing.progress_seconds >= progress
                 && (existing.timestamp >= item.timestamp
                     || item.timestamp.saturating_sub(existing.timestamp) < 60)
@@ -456,6 +510,7 @@ impl HistoryManager {
             let excess = self.recent.len() - 100;
             self.recent.drain(0..excess);
         }
+        self.prune_watched();
         self.save();
     }
     pub fn record_start(&mut self, item: &WatchHistoryItem, start_pos: u64) {
@@ -486,6 +541,7 @@ impl HistoryManager {
             let excess = self.recent.len() - 100;
             self.recent.drain(0..excess);
         }
+        self.prune_watched();
         self.save();
     }
 
@@ -555,9 +611,22 @@ impl HistoryManager {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(state) = serde_json::from_str::<PendingPlaybackState>(&content) {
-                        pending_files.push((path, state));
+                match fs::read_to_string(&path) {
+                    Ok(content) => match serde_json::from_str::<PendingPlaybackState>(&content) {
+                        Ok(state) => pending_files.push((path, state)),
+                        Err(e) => {
+                            log::warn!(
+                                "rotating unparseable pending playback state {}: {e}",
+                                crate::logging::sanitize_path(&path)
+                            );
+                            crate::config::rotate_corrupt_file(&path, "pending playback state");
+                        }
+                    },
+                    Err(e) => {
+                        log::warn!(
+                            "could not read pending playback state {}: {e}",
+                            crate::logging::sanitize_path(&path)
+                        );
                     }
                 }
             }
@@ -741,10 +810,9 @@ mod tests {
             watched: HashSet::new(),
         };
 
-        let temp_dir = std::env::temp_dir().join(format!("mb_test_hist_{}", std::process::id()));
-        std::fs::create_dir_all(&temp_dir).unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
 
-        let state_file = temp_dir.join("moviebox_mb_series_1_1.json");
+        let state_file = temp_dir.path().join("moviebox_mb_series_1_1.json");
         let state = PendingPlaybackState {
             provider: "moviebox".to_string(),
             subject_id: "mb_series".to_string(),
@@ -762,13 +830,11 @@ mod tests {
         };
         std::fs::write(&state_file, serde_json::to_string(&state).unwrap()).unwrap();
 
-        let modified = manager.reconcile_from_dir(&temp_dir);
+        let modified = manager.reconcile_from_dir(temp_dir.path());
         assert!(modified);
         assert!(manager.is_watched("moviebox", "mb_series", 1, 1));
         assert_eq!(manager.recent.first().unwrap().episode, 2);
         assert!(!state_file.exists());
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
     #[test]
     fn test_history_item_live_stream_without_duration_not_in_progress() {
@@ -782,5 +848,36 @@ mod tests {
 
         item.duration_seconds = Some(3600);
         assert!(item.is_in_progress());
+    }
+
+    #[test]
+    fn test_update_progress_persists_completed_flip_without_progress_increase() {
+        let mut manager = HistoryManager::default();
+        let item = dummy_item("moviebox", "mb_flip", "Flip Test", 1, "2024", 0, 0);
+        manager.update_progress(item.clone(), 1800, Some(3600), false);
+        assert!(!manager.is_watched("moviebox", "mb_flip", 0, 0));
+        assert!(!manager.recent[0].completed);
+
+        manager.update_progress(item, 1200, Some(3600), true);
+        assert!(manager.is_watched("moviebox", "mb_flip", 0, 0));
+        assert!(manager.recent[0].completed);
+        assert_eq!(manager.recent[0].progress_seconds, 1200);
+    }
+
+    #[test]
+    fn test_history_load_and_save_at_explicit_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+
+        let mut manager = HistoryManager::load_from_path(Some(&path));
+        assert!(manager.recent.is_empty());
+
+        let item = dummy_item("moviebox", "mb_path", "Path Test", 1, "2025", 0, 0);
+        manager.update_progress(item, 900, Some(1800), false);
+        manager.save_to_path(&path);
+
+        let reloaded = HistoryManager::load_from_path(Some(&path));
+        assert_eq!(reloaded.recent.len(), 1);
+        assert_eq!(reloaded.recent[0].subject_id, "mb_path");
     }
 }

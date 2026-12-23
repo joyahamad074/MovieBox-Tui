@@ -10,7 +10,9 @@ impl App {
         headers: Vec<(String, String)>,
         max_height: Option<u64>,
     ) {
-        if self.state.download_progress.is_some() || self.state.active_screen != Screen::Details {
+        if self.state.download_progress.is_some()
+            || (self.state.active_screen != Screen::Details && self.state.download_queue_total == 0)
+        {
             return;
         }
         let Some(link) = link else {
@@ -30,6 +32,16 @@ impl App {
             }
             return;
         };
+
+        if !crate::net::is_http_url(&link) {
+            self.state.is_waiting_for_download_stream = false;
+            self.action_sender
+                .send(Action::DownloadFailed(
+                    "Only HTTP/HTTPS streams supported.".to_string(),
+                ))
+                .ok();
+            return;
+        }
 
         let raw_title = self
             .state
@@ -115,7 +127,7 @@ impl App {
 
         let cancel = self.state.cancel_download.clone();
         let sender = self.action_sender.clone();
-        let user_agent = self.service.client.user_agent().to_string();
+        let user_agent = self.service.user_agent().to_string();
 
         let mut client_builder = crate::net::http_client_builder_base()
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -145,14 +157,14 @@ impl App {
                 log::warn!(
                     "failed to build custom download client ({err}), falling back to default"
                 );
-                self.service.http_client.clone()
+                self.service.http_client().clone()
             });
 
         let is_dash = crate::player::is_dash_url(&link);
 
         self.request_tasks.cancel_download();
         let validation_base_dir = base_dir.clone();
-        let sub_http_client = self.service.http_client.clone();
+        let sub_http_client = self.service.http_client().clone();
         let sub_headers = headers.clone();
         let handle = tokio::spawn(async move {
             if let Err(error) = prepare_target_dir(&validation_base_dir, &target_dir).await {
@@ -174,72 +186,33 @@ impl App {
                 };
 
                 let subtitle_path = destination.with_extension(final_ext);
-                let mut sub_req = sub_http_client.get(&subtitle_url);
-                let sub_host = crate::proxy::extract_host_authority(&subtitle_url);
-                let referer_host = sub_headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
-                    .and_then(|(_, val)| crate::proxy::extract_host_authority(val));
-                let same_host = sub_host.is_some() && sub_host == referer_host;
-                for (name, val) in &sub_headers {
-                    if crate::proxy::should_forward_header(same_host, name) {
-                        sub_req = sub_req.header(name.as_str(), val.as_str());
-                    }
-                }
-                let result =
-                    tokio::time::timeout(std::time::Duration::from_secs(30), sub_req.send()).await;
-                match result {
-                    Ok(Ok(response)) => {
-                        let status = response.status();
-                        if !status.is_success() {
+                match crate::service::fetch_subtitle_bytes(
+                    &sub_http_client,
+                    &subtitle_url,
+                    &sub_headers,
+                    30,
+                )
+                .await
+                {
+                    Ok(bytes) => {
+                        if let Err(io_err) = tokio::fs::write(subtitle_path, bytes).await {
                             sender
                                 .send(Action::SetStatus(format!(
-                                    "Warning: Subtitle unavailable (HTTP {}).",
-                                    status.as_u16()
+                                    "Warning: Subtitle save failed ({}).",
+                                    io_err.kind()
                                 )))
                                 .ok();
-                        } else {
-                            match response.bytes().await {
-                                Ok(bytes) => {
-                                    if let Err(io_err) =
-                                        tokio::fs::write(subtitle_path, bytes).await
-                                    {
-                                        sender
-                                            .send(Action::SetStatus(format!(
-                                                "Warning: Subtitle save failed ({}).",
-                                                io_err.kind()
-                                            )))
-                                            .ok();
-                                    }
-                                }
-                                Err(_) => {
-                                    sender
-                                        .send(Action::SetStatus(
-                                            "Warning: Subtitle read interrupted.".to_string(),
-                                        ))
-                                        .ok();
-                                }
-                            }
                         }
                     }
-                    Ok(Err(req_err)) => {
-                        let reason = if req_err.is_timeout() {
-                            "timed out"
+                    Err(err) => {
+                        let msg = if let Some(code) = err.strip_prefix("HTTP ") {
+                            format!("Warning: Subtitle unavailable (HTTP {code}).")
+                        } else if err == "read error" {
+                            "Warning: Subtitle read interrupted.".to_string()
                         } else {
-                            "connection failed"
+                            format!("Warning: Subtitle download {err}.")
                         };
-                        sender
-                            .send(Action::SetStatus(format!(
-                                "Warning: Subtitle download {reason}."
-                            )))
-                            .ok();
-                    }
-                    Err(_) => {
-                        sender
-                            .send(Action::SetStatus(
-                                "Warning: Subtitle download timed out.".to_string(),
-                            ))
-                            .ok();
+                        sender.send(Action::SetStatus(msg)).ok();
                     }
                 }
             }
@@ -267,17 +240,10 @@ impl App {
 
                 let mut cmd = tokio::process::Command::new(ytdlp_bin);
                 for (k, v) in &headers {
-                    let clean_k: String = k
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                        .collect();
-                    let clean_v: String = v
-                        .chars()
-                        .filter(|c| !c.is_control() && *c != '\r' && *c != '\n')
-                        .collect();
-                    if clean_k.is_empty() || clean_v.is_empty() {
+                    let Some((clean_k, clean_v)) = crate::player::sanitize_header_pair(k, v, false)
+                    else {
                         continue;
-                    }
+                    };
                     if clean_k.eq_ignore_ascii_case("user-agent") {
                         cmd.arg("--user-agent").arg(clean_v);
                     } else {
@@ -302,6 +268,7 @@ impl App {
                     .arg("-o")
                     .arg(&destination)
                     .arg("--force-overwrites")
+                    .arg("--")
                     .arg(&link);
                 #[cfg(target_os = "windows")]
                 {
@@ -545,11 +512,35 @@ impl App {
 }
 
 impl App {
+    pub(super) async fn stop_download_gracefully(&mut self) {
+        self.state
+            .cancel_download
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.request_tasks.download.as_mut() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        }
+        self.request_tasks.cancel_download();
+    }
+
     pub(super) async fn handle_download(&mut self, action: Action) -> Option<()> {
         match action {
-            Action::DownloadStream(subtitle_url) => {
+            Action::DownloadStream(subtitle_url, token) => {
                 if self.state.is_resolving_playback {
                     return None;
+                }
+                if let Some(tok) = &token {
+                    let &(token_gen, ref token_subj, token_season, token_episode) = tok.as_ref();
+                    if !self.playback_token_current(token_gen, token_subj)
+                        || token_season != self.state.selected_season
+                        || token_episode != self.state.selected_episode
+                    {
+                        self.state.is_resolving_playback = false;
+                        if self.state.is_waiting_for_download_stream {
+                            self.state.reset_download_queue();
+                            self.state.is_fetching_streams = false;
+                        }
+                        return None;
+                    }
                 }
                 self.state.is_resolving_playback = true;
                 if self.current_subject_provider() == ProviderKind::FourKHdHub
@@ -557,104 +548,10 @@ impl App {
                     || self.current_subject_provider() == ProviderKind::Dramachi
                     || self.current_subject_provider().is_bdix()
                 {
-                    if let Some(release) = self.get_selected_release() {
-                        let Some(first_mirror) = release.mirrors.first().cloned() else {
-                            self.state.is_resolving_playback = false;
-                            self.state.notify(
-                                NotificationKind::Error,
-                                "Download unavailable",
-                                "No downloadable mirrors were found for this release.",
-                            );
-                            return None;
-                        };
-                        self.state.notify(
-                            NotificationKind::Info,
-                            "Preparing download",
-                            format!(
-                                "Resolving {} from {}...",
-                                first_mirror.label,
-                                release.provider.label()
-                            ),
-                        );
-                        let client = if release.provider == ProviderKind::Addons
-                            || release.provider == ProviderKind::Dramachi
-                            || release.provider == ProviderKind::BdixCircleFtp
-                            || release.provider == ProviderKind::BdixDhakaFlix
-                        {
-                            let sender_clone = self.action_sender.clone();
-                            let max_height = Some(release.resolution_u64()).filter(|&h| h > 0);
-                            sender_clone
-                                .send(Action::StartDownload(
-                                    subtitle_url,
-                                    Some(first_mirror.resolver_url.clone()),
-                                    first_mirror.headers.clone(),
-                                    max_height,
-                                ))
-                                .ok();
-                            return None;
-                        } else {
-                            match self.service.fourk_client.clone() {
-                                Some(client) => client,
-                                None => {
-                                    self.state.is_resolving_playback = false;
-                                    self.action_sender
-                                        .send(Action::SetStatus(
-                                            "Error: 4KHDHub provider is unavailable".to_string(),
-                                        ))
-                                        .ok();
-                                    return None;
-                                }
-                            }
-                        };
-                        let sender = self.action_sender.clone();
-                        self.request_tasks.spawn_playback_resolve(async move {
-                            let result = tokio::time::timeout(
-                                std::time::Duration::from_secs(18),
-                                client.resolve_release(
-                                    &release,
-                                    crate::providers::ResolutionIntent::Download,
-                                ),
-                            )
-                            .await;
-                            match result {
-                                Ok(Ok(source)) => {
-                                    let max_height =
-                                        Some(release.resolution_u64()).filter(|&h| h > 0);
-                                    sender
-                                        .send(Action::StartDownload(
-                                            subtitle_url,
-                                            Some(source.url),
-                                            source.headers,
-                                            max_height,
-                                        ))
-                                        .ok();
-                                }
-                                Ok(Err(error)) => {
-                                    log::error!("4KHDHub download resolve failed: {error}");
-                                    sender.send(Action::PlayerExited).ok();
-                                    sender
-                                        .send(Action::DownloadFailed(format!(
-                                            "4KHDHub: {}",
-                                            error.user_message()
-                                        )))
-                                        .ok();
-                                }
-                                Err(_) => {
-                                    log::error!("4KHDHub download resolve timed out");
-                                    sender.send(Action::PlayerExited).ok();
-                                    sender
-                                        .send(Action::DownloadFailed(
-                                            "4KHDHub: Timed out.".to_string(),
-                                        ))
-                                        .ok();
-                                }
-                            }
-                        });
-                    } else {
-                        self.action_sender
-                            .send(Action::StartDownload(subtitle_url, None, Vec::new(), None))
-                            .ok();
-                    }
+                    self.resolve_non_moviebox_release(
+                        crate::providers::ResolutionIntent::Download,
+                        subtitle_url,
+                    );
                 } else {
                     let release = self.get_selected_release();
                     let link = self.get_selected_link();
@@ -667,18 +564,24 @@ impl App {
                         .as_ref()
                         .map(|r| r.resolution_u64())
                         .filter(|&h| h > 0);
+                    let (token_gen, token_subj) = self.current_playback_token();
                     self.action_sender
                         .send(Action::StartDownload(
                             subtitle_url,
                             link,
                             headers,
                             max_height,
+                            Box::new((token_gen, token_subj)),
                         ))
                         .ok();
                 }
                 return None;
             }
-            Action::StartDownload(subtitle_url, link, headers, max_height) => {
+            Action::StartDownload(subtitle_url, link, headers, max_height, token) => {
+                let (token_gen, token_subj) = *token;
+                if !self.playback_token_current(token_gen, &token_subj) {
+                    return None;
+                }
                 self.state.is_resolving_playback = false;
                 self.start_resilient_download(subtitle_url, link, headers, max_height);
                 return None;
@@ -703,18 +606,45 @@ impl App {
                         .unwrap_or_default();
                     let season = self.state.selected_season;
                     let episode = self.state.selected_episode;
+                    let token_gen = self.state.provider_generation;
                     self.request_tasks.spawn_playback_resolve(async move {
                         if let Ok(res) = service
                             .get_ext_captions(&subject_id, &rid, &sibling_ids, season, episode)
                             .await
                         {
-                            sender.send(Action::ShowDownloadSubtitlePopup(res)).ok();
+                            sender
+                                .send(Action::ShowDownloadSubtitlePopup(
+                                    res,
+                                    Box::new((token_gen, subject_id.clone(), season, episode)),
+                                ))
+                                .ok();
                         } else {
-                            sender.send(Action::DownloadStream(None)).ok();
+                            sender
+                                .send(Action::DownloadStream(
+                                    None,
+                                    Some(Box::new((
+                                        token_gen,
+                                        subject_id.clone(),
+                                        season,
+                                        episode,
+                                    ))),
+                                ))
+                                .ok();
                         }
                     });
                 } else {
-                    self.action_sender.send(Action::DownloadStream(None)).ok();
+                    let (token_gen, token_subj) = self.current_playback_token();
+                    self.action_sender
+                        .send(Action::DownloadStream(
+                            None,
+                            Some(Box::new((
+                                token_gen,
+                                token_subj,
+                                self.state.selected_season,
+                                self.state.selected_episode,
+                            ))),
+                        ))
+                        .ok();
                 }
             }
             Action::DownloadSeason => {
@@ -730,12 +660,9 @@ impl App {
                 if let Some(idx) = season_array_idx {
                     if idx < self.state.available_episode_numbers.len() {
                         let ep_numbers = self.state.available_episode_numbers[idx].clone();
-                        self.state.download_queue.clear();
-
-                        for ep in ep_numbers {
-                            self.state.download_queue.push_back((season_num, ep));
-                        }
-                        self.state.download_queue_total = self.state.download_queue.len();
+                        let subject_id = self.state.active_subject_id.clone().unwrap_or_default();
+                        self.state
+                            .enqueue_season_download(&subject_id, season_num, &ep_numbers);
                         self.action_sender.send(Action::ProcessDownloadQueue).ok();
                     }
                 }
@@ -746,7 +673,24 @@ impl App {
                     return None;
                 }
 
-                if let Some((season, episode)) = self.state.download_queue.pop_front() {
+                if let Some((queued_subject, season, episode)) =
+                    self.state.download_queue.pop_front()
+                {
+                    let subject_matches =
+                        self.state.active_subject_id.as_deref() == Some(queued_subject.as_str())
+                            || self.state.selected_details.as_ref().is_some_and(|d| {
+                                d.sibling_ids().iter().any(|s| s == &queued_subject)
+                            });
+                    if !subject_matches {
+                        self.state.reset_download_queue();
+                        self.state.is_fetching_streams = false;
+                        self.state.notify(
+                            NotificationKind::Warning,
+                            "Season download cancelled",
+                            "Title changed before the queue finished.",
+                        );
+                        return None;
+                    }
                     self.state.selected_season = season;
                     self.state.selected_episode = episode;
                     let remaining = self.state.download_queue.len();
@@ -790,7 +734,7 @@ impl App {
                         format!("S{season:02}E{episode:02} · {num}/{total}"),
                     );
 
-                    let subject_id = self.state.active_subject_id.clone().unwrap_or_default();
+                    let subject_id = queued_subject.clone();
 
                     self.state.selected_resources.clear();
                     self.state.is_fetching_streams = true;
@@ -804,13 +748,12 @@ impl App {
                             force_refresh: false,
                         })
                         .ok();
-                } else if self.state.download_queue_total > 0 {
+                } else if let Some(total) = self.state.finish_download_queue() {
                     self.state.notify(
                         NotificationKind::Success,
                         "Season downloaded",
-                        format!("{} files completed.", self.state.download_queue_total),
+                        format!("{total} files completed."),
                     );
-                    self.state.download_queue_total = 0;
                 }
             }
 
@@ -845,8 +788,7 @@ impl App {
                 self.state.download_title = None;
                 if self.state.download_queue_total > 0 {
                     let total = self.state.download_queue_total;
-                    let remaining = self.state.download_queue.len();
-                    let completed = total.saturating_sub(remaining + 1);
+                    let completed = self.state.download_queue_completed_count();
                     self.state.notify(
                         NotificationKind::Error,
                         "Season Download Halted",
@@ -856,8 +798,7 @@ impl App {
                     self.state
                         .notify(NotificationKind::Error, "Download Failed", error);
                 }
-                self.state.download_queue.clear();
-                self.state.download_queue_total = 0;
+                self.state.reset_download_queue();
             }
             Action::DownloadPaused(path) => {
                 self.state.download_progress = None;
@@ -865,8 +806,7 @@ impl App {
                 self.state.download_title = None;
                 if self.state.download_queue_total > 0 {
                     let total = self.state.download_queue_total;
-                    let remaining = self.state.download_queue.len();
-                    let completed = total.saturating_sub(remaining + 1);
+                    let completed = self.state.download_queue_completed_count();
                     self.state.notify(
                         NotificationKind::Warning,
                         "Season Download Paused",
@@ -883,8 +823,7 @@ impl App {
                         format!("Paused {file_name}"),
                     );
                 }
-                self.state.download_queue.clear();
-                self.state.download_queue_total = 0;
+                self.state.reset_download_queue();
             }
             Action::ClearDownload => {
                 self.state.download_progress = None;
@@ -892,13 +831,12 @@ impl App {
                 self.state.download_title = None;
                 if !self.state.download_queue.is_empty() {
                     self.action_sender.send(Action::ProcessDownloadQueue).ok();
-                } else if self.state.download_queue_total > 0 {
+                } else if let Some(total) = self.state.finish_download_queue() {
                     self.state.notify(
                         NotificationKind::Success,
                         "Season downloaded",
-                        format!("{} files completed.", self.state.download_queue_total),
+                        format!("{total} files completed."),
                     );
-                    self.state.download_queue_total = 0;
                 }
             }
             Action::CancelDownload => {
@@ -1231,7 +1169,8 @@ mod tests {
         }];
         app.state.resource_list_state.select(Some(0));
 
-        app.handle_download(Action::DownloadStream(None)).await;
+        app.handle_download(Action::DownloadStream(None, None))
+            .await;
 
         let notif = app.state.notifications.back().expect("notification posted");
         assert_eq!(notif.kind, NotificationKind::Error);
@@ -1317,11 +1256,12 @@ mod tests {
         }];
         app.state.resource_list_state.select(Some(0));
 
-        app.handle_download(Action::DownloadStream(None)).await;
+        app.handle_download(Action::DownloadStream(None, None))
+            .await;
 
         let dispatched = app.action_receiver.try_recv().expect("action dispatched");
         match dispatched {
-            Action::StartDownload(_, link, headers, max_height) => {
+            Action::StartDownload(_, link, headers, max_height, ..) => {
                 assert_eq!(max_height, Some(1080));
                 assert_eq!(
                     link.as_deref(),
@@ -1401,11 +1341,12 @@ mod tests {
             Some("480p")
         );
 
-        app.handle_download(Action::DownloadStream(None)).await;
+        app.handle_download(Action::DownloadStream(None, None))
+            .await;
 
         let dispatched = app.action_receiver.try_recv().expect("action dispatched");
         match dispatched {
-            Action::StartDownload(_, link, _, max_height) => {
+            Action::StartDownload(_, link, _, max_height, ..) => {
                 assert_eq!(
                     link.as_deref(),
                     Some("https://example.com/dash/123/index.mpd")
@@ -1426,11 +1367,12 @@ mod tests {
             Some("720p")
         );
 
-        app.handle_download(Action::DownloadStream(None)).await;
+        app.handle_download(Action::DownloadStream(None, None))
+            .await;
 
         let dispatched = app.action_receiver.try_recv().expect("action dispatched");
         match dispatched {
-            Action::StartDownload(_, _, _, max_height) => {
+            Action::StartDownload(_, _, _, max_height, ..) => {
                 assert_eq!(max_height, Some(720));
                 let format_spec = crate::player::ytdlp_format_selector(max_height);
                 assert_eq!(
@@ -1512,7 +1454,9 @@ mod tests {
         let mut app = App::new();
         app.state.active_screen = Screen::Details;
         app.state.active_subject_id = Some("test_subject".to_string());
-        app.state.download_queue.push_back((2, 1));
+        app.state
+            .download_queue
+            .push_back(("test_subject".to_string(), 2, 1));
         app.state.download_queue_total = 1;
 
         app.handle_download(Action::ProcessDownloadQueue).await;
@@ -1531,7 +1475,7 @@ mod tests {
                     assert_eq!(episode, 1);
                     fetched = true;
                 }
-                Action::DownloadStream(_) => {
+                Action::DownloadStream(..) => {
                     downloaded = true;
                 }
                 _ => {}
@@ -1539,5 +1483,32 @@ mod tests {
         }
         assert!(fetched);
         assert!(!downloaded);
+    }
+
+    #[tokio::test]
+    async fn test_start_resilient_download_rejects_non_http_and_flag_like_urls() {
+        let mut app = App::new();
+        app.state.active_screen = Screen::Details;
+        app.state.download_queue.push_back((String::new(), 1, 2));
+        app.state.download_queue_total = 2;
+
+        app.start_resilient_download(None, Some("--exec=calc".to_string()), vec![], None);
+        assert!(app.state.download_progress.is_none());
+        let action = app
+            .action_receiver
+            .try_recv()
+            .expect("DownloadFailed dispatched");
+        assert!(matches!(action, Action::DownloadFailed(_)));
+        app.handle_download(action).await;
+        assert!(app.state.download_queue.is_empty());
+        assert_eq!(app.state.download_queue_total, 0);
+
+        app.start_resilient_download(None, Some("file:///etc/passwd".to_string()), vec![], None);
+        assert!(app.state.download_progress.is_none());
+        let action2 = app
+            .action_receiver
+            .try_recv()
+            .expect("DownloadFailed dispatched");
+        assert!(matches!(action2, Action::DownloadFailed(_)));
     }
 }

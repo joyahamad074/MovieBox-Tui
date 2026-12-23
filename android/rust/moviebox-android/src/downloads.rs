@@ -418,7 +418,7 @@ impl MovieBoxCore {
 }
 
 pub(crate) fn discard_partial(path: &Path) {
-    for suffix in ["part", "part.json"] {
+    for suffix in ["part", "part.json", "part.lock"] {
         let mut name = path
             .file_name()
             .map(|n| n.to_os_string())
@@ -445,13 +445,32 @@ fn discard_partial_for_stem(probe: &Path) {
         let Some(rest) = name.strip_prefix(&format!("{stem}.")) else {
             continue;
         };
-        let partial =
-            rest.ends_with(".part") || rest.ends_with(".part.json") || rest.ends_with(".mux.part");
+        let partial = rest.ends_with(".part")
+            || rest.ends_with(".part.json")
+            || rest.ends_with(".part.lock")
+            || rest.ends_with(".mux.part");
         if partial {
             let _ = std::fs::remove_file(entry.path());
         } else if rest.ends_with(".dash") && entry.path().is_dir() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
+    }
+}
+
+/// Removes the lock of a download that Android killed.
+///
+/// The shared core only considers a `.part.lock` abandoned after a week, but Android ends app
+/// processes all the time and the download must resume as soon as it restarts. Only this app's
+/// single process writes here, so a lock naming another process has no owner left.
+fn remove_abandoned_lock(destination: &Path) {
+    let mut name = destination.file_name().unwrap_or_default().to_os_string();
+    name.push(".part.lock");
+    let lock = destination.with_file_name(name);
+    let Ok(owner) = std::fs::read_to_string(&lock) else {
+        return;
+    };
+    if owner.trim().parse() != Ok(std::process::id()) {
+        let _ = std::fs::remove_file(&lock);
     }
 }
 
@@ -461,8 +480,9 @@ async fn download_progressive(
     destination: &Path,
     control: &DownloadControl,
 ) -> Result<(bool, u64), CoreError> {
-    let client = client_with_headers(&source.headers, service.client.user_agent())?;
+    let client = client_with_headers(&source.headers, service.user_agent())?;
     control.set_phase(DownloadPhase::Downloading);
+    remove_abandoned_lock(destination);
     let outcome = moviebox_tui::download::download(
         &client,
         &source.url,
@@ -483,6 +503,9 @@ async fn download_progressive(
         }
         moviebox_tui::download::DownloadError::Paused => CoreError::Cancelled {
             detail: "Download paused.".to_string(),
+        },
+        busy @ moviebox_tui::download::DownloadError::AlreadyInProgress => CoreError::Unavailable {
+            detail: busy.user_message(),
         },
         other => CoreError::network(other.user_message()),
     })?;
@@ -538,6 +561,25 @@ async fn fetch_download_subtitle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_locks_of_dead_processes_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("Movie.mp4");
+        let lock = dir.path().join("Movie.mp4.part.lock");
+        let own = std::process::id();
+
+        for (owner, kept) in [
+            (own.to_string(), true),
+            ((own + 1).to_string(), false),
+            (String::new(), false),
+        ] {
+            std::fs::write(&lock, &owner).unwrap();
+            remove_abandoned_lock(&destination);
+            assert_eq!(lock.exists(), kept, "owner {owner:?}");
+        }
+        remove_abandoned_lock(&destination);
+    }
     use moviebox_tui::providers::SourceMirror;
 
     fn release(name: &str, quality: &str, size: u64) -> Release {

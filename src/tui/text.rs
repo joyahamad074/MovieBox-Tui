@@ -2,6 +2,22 @@ use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+pub fn star(basic_terminal: bool) -> &'static str {
+    if basic_terminal { "* " } else { "★ " }
+}
+
+pub fn selection_marker(basic_terminal: bool) -> &'static str {
+    if basic_terminal { "> " } else { "› " }
+}
+
+pub fn check_glyph(basic_terminal: bool) -> &'static str {
+    if basic_terminal { "* " } else { "✓ " }
+}
+
+pub fn compass_glyph(basic_terminal: bool) -> &'static str {
+    if basic_terminal { "*" } else { "✦" }
+}
+
 pub fn width(value: &str) -> usize {
     if value.is_ascii() {
         value.len()
@@ -188,6 +204,20 @@ impl TextInputBuffer {
         true
     }
 
+    pub fn delete_to_end(&mut self) -> bool {
+        if self.cursor >= self.len_graphemes() {
+            return false;
+        }
+        let start_byte = self
+            .content
+            .grapheme_indices(true)
+            .nth(self.cursor)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.content.len());
+        self.content.truncate(start_byte);
+        true
+    }
+
     pub fn clear(&mut self) {
         self.content.clear();
         self.cursor = 0;
@@ -247,7 +277,28 @@ impl TextInputBuffer {
                 self.delete_word_backwards();
                 true
             }
-            KeyCode::Char(c) if !c.is_control() => {
+            KeyCode::Char('a') | KeyCode::Char('A')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.move_home();
+                true
+            }
+            KeyCode::Char('e') | KeyCode::Char('E')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.move_end();
+                true
+            }
+            KeyCode::Char('k') | KeyCode::Char('K')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.delete_to_end()
+            }
+            KeyCode::Char(c)
+                if !c.is_control()
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                        == key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 self.insert(c);
                 true
             }
@@ -325,6 +376,46 @@ impl PartialEq<TextInputBuffer> for String {
     fn eq(&self, other: &TextInputBuffer) -> bool {
         *self == other.content
     }
+}
+
+pub fn truncate_line(
+    line: ratatui::text::Line<'_>,
+    max_width: usize,
+) -> ratatui::text::Line<'static> {
+    if line.width() <= max_width {
+        let spans: Vec<_> = line
+            .spans
+            .iter()
+            .map(|sp| ratatui::text::Span::styled(sp.content.clone().into_owned(), sp.style))
+            .collect();
+        let mut out = ratatui::text::Line::from(spans);
+        out.style = line.style;
+        out.alignment = line.alignment;
+        return out;
+    }
+    let mut budget = max_width;
+    let mut spans = Vec::new();
+    for span in line.spans {
+        if budget == 0 {
+            break;
+        }
+        let w = width(&span.content);
+        if w <= budget {
+            budget -= w;
+            spans.push(ratatui::text::Span::styled(
+                span.content.into_owned(),
+                span.style,
+            ));
+        } else {
+            let cut = truncate_width(&span.content, budget);
+            spans.push(ratatui::text::Span::styled(cut.into_owned(), span.style));
+            budget = 0;
+        }
+    }
+    let mut out = ratatui::text::Line::from(spans);
+    out.style = line.style;
+    out.alignment = line.alignment;
+    out
 }
 
 pub fn truncate_width<'a>(value: &'a str, max_width: usize) -> Cow<'a, str> {
@@ -577,12 +668,15 @@ pub fn parse_duration_seconds(d: &str) -> Option<u64> {
         if parts.len() == 2 {
             let m: u64 = parts[0].trim().parse().ok()?;
             let s: u64 = parts[1].trim().parse().ok()?;
-            return Some(m * 60 + s);
+            return m.checked_mul(60)?.checked_add(s);
         } else if parts.len() == 3 {
             let h: u64 = parts[0].trim().parse().ok()?;
             let m: u64 = parts[1].trim().parse().ok()?;
             let s: u64 = parts[2].trim().parse().ok()?;
-            return Some(h * 3600 + m * 60 + s);
+            return h
+                .checked_mul(3600)?
+                .checked_add(m.checked_mul(60)?)?
+                .checked_add(s);
         }
     }
     let mut total = 0u64;
@@ -593,19 +687,19 @@ pub fn parse_duration_seconds(d: &str) -> Option<u64> {
             current_num.push(c);
         } else if c == 'h' || c == 'H' {
             if let Ok(n) = current_num.parse::<u64>() {
-                total += n * 3600;
+                total = total.checked_add(n.checked_mul(3600)?)?;
                 found_any = true;
             }
             current_num.clear();
         } else if c == 'm' || c == 'M' {
             if let Ok(n) = current_num.parse::<u64>() {
-                total += n * 60;
+                total = total.checked_add(n.checked_mul(60)?)?;
                 found_any = true;
             }
             current_num.clear();
         } else if c == 's' || c == 'S' {
             if let Ok(n) = current_num.parse::<u64>() {
-                total += n;
+                total = total.checked_add(n)?;
                 found_any = true;
             }
             current_num.clear();
@@ -613,7 +707,7 @@ pub fn parse_duration_seconds(d: &str) -> Option<u64> {
     }
     if !current_num.is_empty() && !found_any {
         if let Ok(n) = current_num.parse::<u64>() {
-            total += n * 60;
+            total = total.checked_add(n.checked_mul(60)?)?;
             found_any = true;
         }
     }
@@ -636,6 +730,9 @@ mod tests {
         assert_eq!(parse_duration_seconds("2h 15m"), Some(8100));
         assert_eq!(parse_duration_seconds("45m"), Some(2700));
         assert_eq!(parse_duration_seconds("N/A"), None);
+        assert_eq!(parse_duration_seconds("1:30"), Some(90));
+        assert_eq!(parse_duration_seconds("18446744073709551615:60"), None);
+        assert_eq!(parse_duration_seconds("9999999999999999999h"), None);
         assert_eq!(parse_duration_seconds(""), None);
     }
 
@@ -889,5 +986,29 @@ mod tests {
         assert_eq!(width(""), 0);
         assert_eq!(width("abc 123"), 7);
         assert_eq!(width("🦀"), 2);
+    }
+
+    #[test]
+    fn altgr_input_and_truncate_line_preserve_style() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Alignment;
+        use ratatui::style::{Color, Style};
+
+        let mut buf = TextInputBuffer::default();
+        assert!(buf.handle_key(KeyEvent::new(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        )));
+        assert_eq!(buf.as_str(), "@");
+        assert!(!buf.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT,)));
+        assert_eq!(buf.as_str(), "@");
+
+        let style = Style::default().fg(Color::Yellow);
+        let line = ratatui::text::Line::from("Hello, world!")
+            .style(style)
+            .alignment(Alignment::Center);
+        let truncated = truncate_line(line, 8);
+        assert_eq!(truncated.style, style);
+        assert_eq!(truncated.alignment, Some(Alignment::Center));
     }
 }

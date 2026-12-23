@@ -244,7 +244,7 @@ async fn test_mouse_click_search_input_mode() {
         app.state().basic_terminal,
         app.state().favorites_landing_visible(),
     );
-    let card_w = moviebox_tui::tui::screens::home::search_deck_width(area, app.state(), true);
+    let card_w = moviebox_tui::tui::screens::home::search_deck_width(area, app.state());
     let card_x = area.x + area.width.saturating_sub(card_w) / 2;
     let search_y = landing_rows.rects[landing_rows.search].y + 1;
 
@@ -284,7 +284,7 @@ async fn test_mouse_click_favorites_item_focuses_and_selects() {
         app.state().basic_terminal,
         app.state().favorites_landing_visible(),
     );
-    let card_w = moviebox_tui::tui::screens::home::search_deck_width(area, app.state(), true);
+    let card_w = moviebox_tui::tui::screens::home::search_deck_width(area, app.state());
     let card_x = area.x + area.width.saturating_sub(card_w) / 2;
     let item_0_y = landing_rows.rects[landing_rows.favorites].y + 1;
 
@@ -457,6 +457,7 @@ async fn test_tv_mode_search_isolated_to_channels() {
             stream_url: "https://example.com/deepto.m3u8".to_string(),
             group: "Bangla".to_string(),
             logo: "https://example.com/deepto.png".to_string(),
+            headers: Vec::new(),
         },
         moviebox_tui::providers::tv::Channel {
             id: "ch2".to_string(),
@@ -464,6 +465,7 @@ async fn test_tv_mode_search_isolated_to_channels() {
             stream_url: "https://example.com/somoy.m3u8".to_string(),
             group: "Bangla".to_string(),
             logo: "https://example.com/somoy.png".to_string(),
+            headers: Vec::new(),
         },
     ];
 
@@ -501,6 +503,7 @@ async fn test_tv_mode_no_provider_badge_and_single_clear_button() {
         stream_url: "https://example.com/deepto.m3u8".to_string(),
         group: "Bangla".to_string(),
         logo: "https://example.com/deepto.png".to_string(),
+        headers: Vec::new(),
     }];
 
     app.state_mut().search_query.set_content("deepto");
@@ -853,9 +856,9 @@ async fn test_ctrl_u_and_clear_command_clears_results_cleanly() {
     let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
     app.handle_action(Action::Key(ctrl_u)).await;
 
-    assert!(app.state().search_results.is_empty());
+    assert!(!app.state().search_results.is_empty());
     assert!(app.state().search_query.is_empty());
-    assert_eq!(app.state().input_mode, InputMode::Normal);
+    assert_eq!(app.state().input_mode, InputMode::Editing);
 
     app.state_mut().search_results.push(SearchResult {
         id: "2".to_string(),

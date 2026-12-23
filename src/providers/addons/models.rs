@@ -7,9 +7,10 @@ pub enum AddonResource {
     Simple(String),
     Detailed {
         name: String,
-        types: Option<Vec<String>>,
-        #[serde(rename = "idPrefixes")]
-        id_prefixes: Option<Vec<String>>,
+        #[serde(default)]
+        types: Vec<String>,
+        #[serde(rename = "idPrefixes", default)]
+        id_prefixes: Vec<String>,
     },
 }
 
@@ -54,8 +55,6 @@ pub struct AddonManifest {
     pub catalogs: Vec<CatalogDefinition>,
     #[serde(rename = "idPrefixes", default)]
     pub id_prefixes: Vec<String>,
-    pub logo: Option<String>,
-    pub background: Option<String>,
 }
 
 impl AddonManifest {
@@ -75,6 +74,21 @@ impl AddonManifest {
 
     pub fn provides_catalog(&self) -> bool {
         self.provides_resource("catalog") || !self.catalogs.is_empty()
+    }
+
+    pub fn stream_resource_constraints(&self) -> (Vec<String>, Vec<String>) {
+        for resource in &self.resources {
+            if let AddonResource::Detailed {
+                name,
+                types,
+                id_prefixes,
+            } = resource
+                && name.eq_ignore_ascii_case("stream")
+            {
+                return (types.clone(), id_prefixes.clone());
+            }
+        }
+        (Vec::new(), Vec::new())
     }
 }
 
@@ -180,6 +194,50 @@ where
     }
 
     deserializer.deserialize_any(UsizeOrStringVisitor)
+}
+
+fn de_opt_u64_or_string<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct U64OrStringVisitor;
+    impl<'de> serde::de::Visitor<'de> for U64OrStringVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a u64, string, or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok((v >= 0).then_some(v as u64))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok((v.is_finite() && v >= 0.0).then_some(v as u64))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.trim().parse::<u64>().ok())
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(v.trim().parse::<u64>().ok())
+        }
+    }
+
+    deserializer.deserialize_any(U64OrStringVisitor)
 }
 
 fn de_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -321,12 +379,6 @@ pub struct MetaItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CatalogResponse {
-    #[serde(default)]
-    pub metas: Vec<MetaItem>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetaVideo {
     #[serde(default)]
     pub id: Option<String>,
@@ -402,15 +454,16 @@ pub struct MetaDetail {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamBehaviorHints {
-    #[serde(rename = "notWebReady", default)]
-    pub not_web_ready: bool,
     #[serde(default)]
     pub headers: Option<HashMap<String, String>>,
     #[serde(rename = "proxyHeaders", default)]
     pub proxy_headers: Option<serde_json::Value>,
-    #[serde(rename = "videoSize")]
+    #[serde(
+        rename = "videoSize",
+        default,
+        deserialize_with = "de_opt_u64_or_string"
+    )]
     pub video_size: Option<u64>,
-    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -437,9 +490,13 @@ pub struct InstalledAddon {
     #[serde(default)]
     pub provides_stream: bool,
     #[serde(default)]
-    pub id_prefixes: Vec<String>,
-    #[serde(default)]
     pub types: Vec<String>,
+    #[serde(default)]
+    pub catalogs: Vec<CatalogDefinition>,
+    #[serde(default)]
+    pub stream_types: Vec<String>,
+    #[serde(default)]
+    pub stream_id_prefixes: Vec<String>,
 }
 
 impl InstalledAddon {
@@ -455,17 +512,37 @@ impl InstalledAddon {
             provides_catalog: true,
             provides_meta: true,
             provides_stream: false,
-            id_prefixes: vec!["tt".to_string()],
             types: vec!["movie".to_string(), "series".to_string()],
+            catalogs: Vec::new(),
+            stream_types: Vec::new(),
+            stream_id_prefixes: Vec::new(),
         }
     }
 
     pub fn is_core(&self) -> bool {
-        self.name.eq_ignore_ascii_case("cinemeta")
-            || self.manifest_url.to_lowercase().contains("cinemeta")
+        let u = self.manifest_url.trim().trim_end_matches('/');
+        u == Self::CINEMETA_MANIFEST
+            || u == "http://v3-cinemeta.strem.io/manifest.json"
+            || u == "v3-cinemeta.strem.io/manifest.json"
+            || u == "stremio://v3-cinemeta.strem.io/manifest.json"
+    }
+
+    pub fn refresh_from_manifest(&mut self, manifest: &AddonManifest) {
+        self.name = manifest.name.clone();
+        self.version = manifest.version.clone();
+        self.description = manifest.description.clone();
+        self.provides_catalog = manifest.provides_catalog();
+        self.provides_meta = manifest.provides_meta();
+        self.provides_stream = manifest.provides_stream();
+        self.types = manifest.types.clone();
+        self.catalogs = manifest.catalogs.clone();
+        let (stream_types, stream_id_prefixes) = manifest.stream_resource_constraints();
+        self.stream_types = stream_types;
+        self.stream_id_prefixes = stream_id_prefixes;
     }
 
     pub fn from_manifest(manifest_url: String, manifest: &AddonManifest) -> Self {
+        let (stream_types, stream_id_prefixes) = manifest.stream_resource_constraints();
         Self {
             manifest_url,
             name: manifest.name.clone(),
@@ -475,8 +552,10 @@ impl InstalledAddon {
             provides_catalog: manifest.provides_catalog(),
             provides_meta: manifest.provides_meta(),
             provides_stream: manifest.provides_stream(),
-            id_prefixes: manifest.id_prefixes.clone(),
             types: manifest.types.clone(),
+            catalogs: manifest.catalogs.clone(),
+            stream_types,
+            stream_id_prefixes,
         }
     }
 }
@@ -505,6 +584,26 @@ pub fn curated_catalog_presets(addons: &[InstalledAddon]) -> Vec<AddonCatalogTar
         } else {
             String::new()
         };
+
+        if !addon.catalogs.is_empty() {
+            for catalog in &addon.catalogs {
+                let label = catalog
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("Top {}", catalog.r#type));
+                targets.push(AddonCatalogTarget {
+                    label: format!("{label}{suffix}"),
+                    addon_name: addon.name.clone(),
+                    manifest_url: addon.manifest_url.clone(),
+                    r#type: catalog.r#type.clone(),
+                    catalog_id: catalog.id.clone(),
+                });
+            }
+            if targets.len() >= 6 {
+                break;
+            }
+            continue;
+        }
 
         let has_movies =
             addon.types.is_empty() || addon.types.iter().any(|t| t.eq_ignore_ascii_case("movie"));

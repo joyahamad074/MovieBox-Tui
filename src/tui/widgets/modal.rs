@@ -2,8 +2,8 @@ use ratatui::{
     Frame,
     layout::{Alignment, Rect},
     style::Style,
-    text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    text::Line,
+    widgets::{Block, Borders},
 };
 
 use crate::tui::{overlay, theme::Theme};
@@ -15,7 +15,6 @@ pub struct ModalFrame<'a> {
     border_style: Option<Style>,
     title_style: Option<Style>,
     title_bottom: Option<Line<'a>>,
-    title_bottom_alignment: Alignment,
 }
 
 impl<'a> ModalFrame<'a> {
@@ -27,17 +26,11 @@ impl<'a> ModalFrame<'a> {
             border_style: None,
             title_style: None,
             title_bottom: None,
-            title_bottom_alignment: Alignment::Center,
         }
     }
 
     pub fn title_bottom(mut self, bottom: Line<'a>) -> Self {
         self.title_bottom = Some(bottom);
-        self
-    }
-
-    pub fn title_bottom_alignment(mut self, alignment: Alignment) -> Self {
-        self.title_bottom_alignment = alignment;
         self
     }
 
@@ -65,32 +58,24 @@ impl<'a> ModalFrame<'a> {
                 .title_style(self.title_style.unwrap_or(self.theme.title));
         }
         if let Some(bottom) = self.title_bottom.clone() {
-            block = block
-                .title_bottom(bottom)
-                .title_alignment(self.title_bottom_alignment);
+            let budget = (area.width as usize).saturating_sub(4);
+            let fits = bottom.width() <= budget;
+            let bottom = if fits {
+                bottom
+            } else {
+                crate::tui::text::truncate_line(bottom, budget)
+            };
+            block = block.title_bottom(bottom.alignment(if fits {
+                Alignment::Center
+            } else {
+                Alignment::Left
+            }));
         }
         let inner = block.inner(area);
         frame.render_widget(block, area);
         inner
     }
 }
-pub fn render_modal_footer(
-    frame: &mut Frame,
-    area: Rect,
-    spans: Vec<Span<'static>>,
-    theme: &Theme,
-) {
-    let footer = Line::from(spans);
-    frame.render_widget(
-        Paragraph::new(footer).alignment(Alignment::Center).block(
-            Block::default()
-                .borders(Borders::TOP)
-                .border_style(theme.muted),
-        ),
-        area,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,20 +112,5 @@ mod tests {
             buffer[(popup.x + popup.width - 1, popup.y + popup.height - 1)].bg,
             ratatui::style::Color::Reset
         );
-    }
-
-    #[test]
-    fn test_render_modal_footer() {
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let theme = Theme::default();
-
-        terminal
-            .draw(|f| {
-                let footer_area = Rect::new(10, 15, 60, 2);
-                let spans = vec![Span::raw("Enter: Save  Esc: Cancel")];
-                render_modal_footer(f, footer_area, spans, &theme);
-            })
-            .unwrap();
     }
 }

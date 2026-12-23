@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_NAME="MovieBox-Tui"
+APP_NAME="MovieBox-TUI"
 BIN_NAME="moviebox-tui"
 REPO="mesamirh/MovieBox-Tui"
 DEFAULT_INSTALL_DIR="$HOME/.local/bin"
+HEADER_PRINTED=0
 
 VERSION=""
 CUSTOM_DIR=""
@@ -12,6 +13,10 @@ FORCE=0
 DRY_RUN=0
 NO_MODIFY_PATH=0
 UNINSTALL=0
+PURGE=0
+QUIET=0
+YES=0
+[ -n "${CI:-}" ] && QUIET=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -27,13 +32,13 @@ while [ $# -gt 0 ]; do
             VERSION="${2:-}"
             shift 2
             ;;
-        --dir=*)
+        --install-dir=*|--dir=*)
             CUSTOM_DIR="${1#*=}"
             shift
             ;;
-        --dir)
+        --install-dir|--dir)
             if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
-                printf "error: --dir requires a path argument.\n" >&2
+                printf "error: --install-dir requires a path argument.\n" >&2
                 exit 1
             fi
             CUSTOM_DIR="${2:-}"
@@ -55,22 +60,46 @@ while [ $# -gt 0 ]; do
             UNINSTALL=1
             shift
             ;;
+        --purge)
+            PURGE=1
+            UNINSTALL=1
+            shift
+            ;;
+        --quiet|-q)
+            QUIET=1
+            shift
+            ;;
+        --yes|-y)
+            YES=1
+            shift
+            ;;
         --help|-h)
             cat << 'EOF'
 MovieBox-TUI Installer
 
 USAGE:
-    curl -fsSL https://raw.githubusercontent.com/mesamirh/MovieBox-Tui/main/install.sh | bash -s -- [OPTIONS]
+    curl -fsSL https://github.com/mesamirh/MovieBox-Tui/releases/latest/download/install.sh | bash -s -- [OPTIONS]
     ./install.sh [OPTIONS]
 
 OPTIONS:
-    -v, --version <tag>    Install a specific version (e.g. v0.1.14)
-        --dir <path>       Install binary to a custom directory
+    -v, --version <tag>    Install a specific release tag (default: latest)
+        --install-dir <path>
+                           Install binary to a custom directory (--dir alias;
+                           or set MOVIEBOX_INSTALL_DIR)
     -f, --force            Reinstall even if already at the latest version
         --dry-run          Perform preflight checks without writing files
         --no-modify-path   Do not modify shell profile configuration
         --uninstall        Uninstall MovieBox-TUI from your system
+        --purge            With --uninstall: also remove config/data/cache
+    -q, --quiet            Only print errors and the final summary
+    -y, --yes              Answer yes to prompts (reinstall if up to date)
     -h, --help             Show this help message
+
+ADVANCED ENVIRONMENT:
+    MOVIEBOX_RELEASE_URL   Download releases from this base URL instead of
+                           GitHub (https, or http://127.0.0.1 / localhost
+                           for mirrors and tests)
+    MOVIEBOX_INSTALL_DIR   Same as --install-dir
 EOF
             exit 0
             ;;
@@ -80,6 +109,17 @@ EOF
             ;;
     esac
 done
+
+if [ -n "$VERSION" ] && [ "$VERSION" != "local-test" ]; then
+    case "$VERSION" in
+        v*) ;;
+        *) VERSION="v$VERSION" ;;
+    esac
+fi
+
+if [ -z "$CUSTOM_DIR" ] && [ -n "${MOVIEBOX_INSTALL_DIR:-}" ]; then
+    CUSTOM_DIR="$MOVIEBOX_INSTALL_DIR"
+fi
 
 while [ -n "$CUSTOM_DIR" ] && [ "${CUSTOM_DIR%/}" != "$CUSTOM_DIR" ]; do
     CUSTOM_DIR="${CUSTOM_DIR%/}"
@@ -98,57 +138,28 @@ fi
 if [ "$IS_COLOR" -eq 1 ]; then
     C_RESET="\033[0m"
     C_BOLD="\033[1m"
-    C_DIM="\033[2m"
-    
-    if [ "${COLORTERM:-}" = "truecolor" ] || [ "${COLORTERM:-}" = "24bit" ] || [ -n "${WT_SESSION:-}" ] || [ "${TERM_PROGRAM:-}" = "Apple_Terminal" ] || [ "${TERM_PROGRAM:-}" = "iTerm.app" ] || [ "${TERM_PROGRAM:-}" = "ghostty" ] || [ "${TERM_PROGRAM:-}" = "WezTerm" ] || [ "${TERM_PROGRAM:-}" = "warp" ]; then
-        C_MAUVE="\033[38;2;203;166;247m"
-        C_BLUE="\033[38;2;137;180;250m"
-        C_SAPPHIRE="\033[38;2;116;199;236m"
-        C_LAVENDER="\033[38;2;180;190;254m"
-        C_TEAL="\033[38;2;148;226;213m"
-        C_GREEN="\033[38;2;166;227;161m"
-        C_YELLOW="\033[38;2;249;226;175m"
-        C_RED="\033[38;2;243;139;168m"
-        C_TEXT="\033[38;2;205;214;244m"
-        C_SUBTEXT="\033[38;2;166;173;200m"
-        C_MUTED="\033[38;2;108;112;134m"
-    else
-        C_MAUVE="\033[35m"
-        C_BLUE="\033[34m"
-        C_SAPPHIRE="\033[36m"
-        C_LAVENDER="\033[35m"
-        C_TEAL="\033[36m"
-        C_GREEN="\033[32m"
-        C_YELLOW="\033[33m"
-        C_RED="\033[31m"
-        C_TEXT="\033[37m"
-        C_SUBTEXT="\033[37m"
-        C_MUTED="\033[90m"
-    fi
-
-    CURSOR_HIDE="\033[?25l"
-    CURSOR_SHOW="\033[?25h"
+    C_BLUE="\033[34m"
+    C_SAPPHIRE="\033[36m"
+    C_LAVENDER="\033[35m"
+    C_GREEN="\033[32m"
+    C_YELLOW="\033[33m"
+    C_RED="\033[31m"
+    C_TEXT=""
+    C_MUTED="\033[2m"
 else
     C_RESET=""
     C_BOLD=""
-    C_DIM=""
-    C_MAUVE=""
     C_BLUE=""
     C_SAPPHIRE=""
     C_LAVENDER=""
-    C_TEAL=""
     C_GREEN=""
     C_YELLOW=""
     C_RED=""
     C_TEXT=""
-    C_SUBTEXT=""
     C_MUTED=""
-    CURSOR_HIDE=""
-    CURSOR_SHOW=""
 fi
 
 cleanup() {
-    printf "%b" "$CURSOR_SHOW" 2>/dev/null || true
     if [ -n "${TMP_VER_FILE:-}" ] && [ -f "$TMP_VER_FILE" ]; then
         rm -f "$TMP_VER_FILE"
     fi
@@ -161,10 +172,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 log_step() {
+    [ "$QUIET" -eq 1 ] && return 0
     printf "  %b%s%b %b%s%b\n" "$C_BLUE" "→" "$C_RESET" "$C_TEXT" "$1" "$C_RESET"
 }
 
 log_success() {
+    [ "$QUIET" -eq 1 ] && return 0
     printf "  %b%s%b %b%s%b\n" "$C_GREEN" "✔" "$C_RESET" "$C_TEXT" "$1" "$C_RESET"
 }
 
@@ -176,156 +189,90 @@ log_error() {
     printf "  %b%s%b %b%s%b\n" "$C_RED" "✖" "$C_RESET" "$C_TEXT" "$1" "$C_RESET" >&2
 }
 
-clear_screen() {
-    if [ "$IS_TTY" -eq 1 ] && [ "${TERM:-}" != "dumb" ]; then
-        clear 2>/dev/null || printf "\033[2J\033[3J\033[H"
-    fi
-}
-
-get_terminal_cols() {
-    local cols=""
-    if [ -n "${COLUMNS:-}" ] && [[ "$COLUMNS" =~ ^[0-9]+$ ]] && [ "$COLUMNS" -gt 0 ]; then
-        cols="$COLUMNS"
-    elif [ -t 1 ] || [ -t 2 ]; then
-        cols=$(tput cols 2>/dev/null || true)
-        if [ -z "$cols" ] || [ "$cols" -le 0 ] 2>/dev/null; then
-            cols=$(stty size 2>/dev/null | awk '{print $2}')
-        fi
-    fi
-    if [ -z "$cols" ] || [ "$cols" -le 0 ] 2>/dev/null; then
-        cols=80
-    fi
-    printf "%s" "$cols"
-}
+if [ "$(id -u 2>/dev/null || printf 1)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
+    log_warn "Running under sudo: installing for root ($HOME). Your own shell will not find moviebox-tui afterwards — re-run without sudo for a per-user install."
+fi
 
 print_header() {
-    clear_screen
-    local cols
-    cols=$(get_terminal_cols)
-
-    local lines=()
-    local banner_width=0
-
-    if [ "$cols" -ge 76 ]; then
-        banner_width=72
-        lines=(
-            "███╗   ███╗  ██████╗  ██╗   ██╗ ██╗ ███████╗ ██████╗   ██████╗  ██╗  ██╗"
-            "████╗ ████║ ██╔═══██╗ ██║   ██║ ██║ ██╔════╝ ██╔══██╗ ██╔═══██╗ ╚██╗██╔╝"
-            "██╔████╔██║ ██║   ██║ ██║   ██║ ██║ █████╗   ██████╔╝ ██║   ██║  ╚███╔╝ "
-            "██║╚██╔╝██║ ██║   ██║ ╚██╗ ██╔╝ ██║ ██╔══╝   ██╔══██╗ ██║   ██║  ██╔██╗ "
-            "██║ ╚═╝ ██║ ╚██████╔╝  ╚████╔╝  ██║ ███████╗ ██████╔╝ ╚██████╔╝ ██╔╝ ██╗"
-            "╚═╝     ╚═╝  ╚═════╝    ╚═══╝   ╚═╝ ╚══════╝ ╚═════╝   ╚═════╝  ╚═╝  ╚═╝"
-        )
-    elif [ "$cols" -ge 36 ]; then
-        banner_width=31
-        lines=(
-            "█▀▄▀█ █▀█ █ █ █ █▀▀ █▀▄ █▀█ ▀▄▀"
-            "█ ▀ █ █▄█ ▀▄▀ █ ██▄ █▄▀ █▄█ █ █"
-        )
+    if [ "$QUIET" -eq 1 ] || [ "$HEADER_PRINTED" -eq 1 ]; then
+        return 0
+    fi
+    HEADER_PRINTED=1
+    if [ "$IS_COLOR" -eq 1 ]; then
+        printf "\n  %b%bMovieBox-TUI Installer%b\n" "$C_BOLD" "$C_LAVENDER" "$C_RESET"
+        printf "  %b──────────────────────%b\n\n" "$C_MUTED" "$C_RESET"
     else
-        banner_width=12
-        lines=(
-            "MovieBox-TUI"
-        )
-    fi
-
-    local banner_pad=0
-    if [ "$cols" -gt "$banner_width" ]; then
-        banner_pad=$(( (cols - banner_width) / 2 ))
-    fi
-
-    local sub="Official Installer"
-    local sub_len=${#sub}
-    local sub_pad=0
-    if [ "$cols" -gt "$sub_len" ]; then
-        sub_pad=$(( (cols - sub_len) / 2 ))
-    fi
-
-    if [ "$IS_COLOR" -eq 1 ] && [ "$IS_TTY" -eq 1 ]; then
-        printf "%b\n" "$CURSOR_HIDE"
-        printf "%b%b" "$C_BOLD" "$C_MAUVE"
-        for line in "${lines[@]}"; do
-            if [ "$banner_pad" -gt 0 ]; then
-                printf "%*s%s\n" "$banner_pad" "" "$line"
-            else
-                printf "%s\n" "$line"
-            fi
-            sleep 0.02
-        done
-        if [ "$sub_pad" -gt 0 ]; then
-            printf "%*s%b%b%s%b%b\n\n" "$sub_pad" "" "$C_SAPPHIRE" "$C_BOLD" "$sub" "$C_RESET" "$CURSOR_SHOW"
-        else
-            printf "%b%b%s%b%b\n\n" "$C_SAPPHIRE" "$C_BOLD" "$sub" "$C_RESET" "$CURSOR_SHOW"
-        fi
-    else
-        for line in "${lines[@]}"; do
-            if [ "$banner_pad" -gt 0 ]; then
-                printf "%*s%s\n" "$banner_pad" "" "$line"
-            else
-                printf "%s\n" "$line"
-            fi
-        done
-        if [ "$sub_pad" -gt 0 ]; then
-            printf "%*s%s\n\n" "$sub_pad" "" "$sub"
-        else
-            printf "%s\n\n" "$sub"
-        fi
+        printf "\n  MovieBox-TUI Installer\n"
+        printf "  ----------------------\n\n"
     fi
 }
 
 run_spinner() {
     local message="$1"
     shift
-    local cmd=("$@")
-
-    if [ "$IS_TTY" -ne 1 ] || [ "$IS_COLOR" -ne 1 ]; then
-        log_step "$message..."
-        if ! "${cmd[@]}"; then
-            log_error "$message failed."
-            return 1
+    if [ "$QUIET" -eq 0 ] && [ "$IS_TTY" -eq 1 ] && [ "${TERM:-}" != "dumb" ]; then
+        if [ "${1:-}" = "download_files" ]; then
+            log_step "$message..."
+            if "$@"; then
+                printf "\033[1A\r\033[2K\033[1A\r\033[2K"
+                return 0
+            else
+                return $?
+            fi
+        else
+            printf "  %b→%b %s..." "$C_BLUE" "$C_RESET" "$message"
+            if "$@"; then
+                printf "\r\033[2K"
+                return 0
+            else
+                local rc=$?
+                printf "\n"
+                return "$rc"
+            fi
         fi
-        return 0
     fi
+    log_step "$message..."
+    "$@"
+}
 
-    local spin_chars=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
-    local spin_count=${#spin_chars[@]}
-    local spin_idx=0
-
-    local tmp_out
-    tmp_out=$(mktemp)
-
-    printf "%b" "$CURSOR_HIDE"
-    "${cmd[@]}" > "$tmp_out" 2>&1 &
+run_with_timeout() {
+    local secs="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$secs" "$@"
+        return $?
+    fi
+    if command -v gtimeout >/dev/null 2>&1; then
+        gtimeout "$secs" "$@"
+        return $?
+    fi
+    "$@" &
     local pid=$!
-
+    local waited=0
     while kill -0 "$pid" 2>/dev/null; do
-        local frame="${spin_chars[$spin_idx]}"
-        printf "\r\033[K  %b%s%b %b%s...%b" "$C_SAPPHIRE" "$frame" "$C_RESET" "$C_TEXT" "$message" "$C_RESET"
-        spin_idx=$(( (spin_idx + 1) % spin_count ))
-        sleep 0.08
+        if [ "$waited" -ge "$secs" ]; then
+            kill "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+            return 124
+        fi
+        sleep 1
+        waited=$((waited + 1))
     done
-
     wait "$pid"
-    local exit_code=$?
-    printf "%b" "$CURSOR_SHOW"
-
-    if [ "$exit_code" -eq 0 ]; then
-        printf "\r\033[K"
-        rm -f "$tmp_out"
-        return 0
-    else
-        printf "\r\033[K"
-        log_error "$message failed:"
-        cat "$tmp_out" >&2
-        rm -f "$tmp_out"
-        return "$exit_code"
-    fi
 }
 
 do_uninstall() {
     print_header
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log_step "[Dry Run] Would uninstall $APP_NAME (no files will be removed)."
+        if command -v "$BIN_NAME" >/dev/null 2>&1; then
+            log_step "[Dry Run] Would remove: $(command -v "$BIN_NAME")"
+        fi
+        log_step "[Dry Run] Would remove: $HOME/.local/bin/$BIN_NAME (if present)"
+        exit 0
+    fi
     log_step "Uninstalling $APP_NAME..."
-    
+
     local found=0
     local target_paths=(
         "$HOME/.local/bin/$BIN_NAME"
@@ -334,13 +281,15 @@ do_uninstall() {
     if [ -n "${PREFIX:-}" ]; then
         target_paths+=("$PREFIX/bin/$BIN_NAME")
     fi
-
-    if command -v "$BIN_NAME" >/dev/null 2>&1; then
-        local current_path
-        current_path=$(command -v "$BIN_NAME")
-        target_paths+=("$current_path")
+    if [ -n "${CUSTOM_DIR:-}" ]; then
+        target_paths+=("$CUSTOM_DIR/$BIN_NAME")
     fi
 
+    if command -v "$BIN_NAME" >/dev/null 2>&1; then
+        target_paths+=("$(command -v "$BIN_NAME")")
+    fi
+
+    local removed_dirs=()
     for path in "${target_paths[@]}"; do
         if [ -n "$path" ] && [ -f "$path" ]; then
             if [ -w "$path" ] || [ -w "$(dirname "$path")" ]; then
@@ -348,12 +297,67 @@ do_uninstall() {
                 log_success "Removed $path"
                 found=1
             elif command -v sudo >/dev/null 2>&1; then
-                sudo rm -f "$path"
-                log_success "Removed $path (with sudo)"
-                found=1
+                if sudo -n rm -f "$path" 2>/dev/null; then
+                    log_success "Removed $path (with sudo)"
+                    found=1
+                else
+                    log_warn "Could not remove $path (needs sudo). Run: sudo rm -f $path"
+                fi
             fi
+            removed_dirs+=("$(dirname "$path")")
         fi
     done
+
+    for dir in "${removed_dirs[@]+"${removed_dirs[@]}"}"; do
+        rm -f "$dir/$BIN_NAME.old" "$dir/$BIN_NAME.old.exe" 2>/dev/null || true
+        rm -f "$dir"/."$BIN_NAME".new.* "$dir"/.moviebox_update_staged* 2>/dev/null || true
+        rm -f "$dir/moviebox_update_failed.txt" "$dir/moviebox_update_helper.bat" 2>/dev/null || true
+    done
+
+    local rc_files=("$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.config/fish/config.fish")
+    for rc in "${rc_files[@]}"; do
+        [ -f "$rc" ] || continue
+        local changed=0
+        for dir in "${removed_dirs[@]+"${removed_dirs[@]}"}"; do
+            local tmp_rc
+            tmp_rc=$(mktemp)
+            grep -v -F -x \
+                -e "export PATH=\"$dir:\$PATH\"" \
+                -e "fish_add_path $dir" \
+                -e "fish_add_path '$dir'" \
+                "$rc" > "$tmp_rc" || true
+            if ! cmp -s "$rc" "$tmp_rc"; then
+                cat "$tmp_rc" > "$rc"
+                changed=1
+            fi
+            rm -f "$tmp_rc"
+        done
+        if [ "$changed" -eq 1 ]; then
+            log_success "Removed PATH entry from $rc"
+        fi
+    done
+
+    if [ "$PURGE" -eq 1 ]; then
+        local purge_dirs=(
+            "${XDG_CONFIG_HOME:-$HOME/.config}/moviebox-tui"
+            "${XDG_DATA_HOME:-$HOME/.local/share}/moviebox-tui"
+            "${XDG_CACHE_HOME:-$HOME/.cache}/moviebox-tui"
+            "$HOME/.config/moviebox-tui"
+            "$HOME/Library/Application Support/moviebox-tui"
+            "$HOME/Library/Caches/moviebox-tui"
+        )
+        for pdir in "${purge_dirs[@]}"; do
+            case "$pdir" in
+                "$HOME"/*)
+                    if [ -d "$pdir" ]; then
+                        rm -rf "$pdir"
+                        log_success "Purged $pdir"
+                        found=1
+                    fi
+                    ;;
+            esac
+        done
+    fi
 
     if [ "$found" -eq 1 ]; then
         log_success "$APP_NAME was successfully uninstalled."
@@ -389,8 +393,20 @@ if [ "$IS_TERMUX" -eq 1 ]; then
         exit 1
     fi
 elif [ "$OS" = "Darwin" ]; then
-    FILE="MovieBox_macOS_Universal.tar.gz"
-    PLATFORM_NAME="macOS (Universal)"
+    if [ "$ARCH" = "x86_64" ] && command -v sysctl >/dev/null 2>&1 \
+        && [ "$(sysctl -in sysctl.proc_translated 2>/dev/null)" = "1" ]; then
+        ARCH="arm64"
+    fi
+    if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then
+        FILE="MovieBox_macOS_arm64.tar.gz"
+        PLATFORM_NAME="macOS (arm64)"
+    elif [ "$ARCH" = "x86_64" ]; then
+        FILE="MovieBox_macOS_x64.tar.gz"
+        PLATFORM_NAME="macOS (x86_64)"
+    else
+        FILE="MovieBox_macOS_Universal.tar.gz"
+        PLATFORM_NAME="macOS (Universal)"
+    fi
 elif [ "$OS" = "Linux" ]; then
     if [ "$ARCH" = "x86_64" ]; then
         FILE="MovieBox_Linux_x64.tar.gz"
@@ -406,14 +422,17 @@ elif [ "$OS" = "Linux" ]; then
         fi
         FILE="MovieBox_Linux_arm64.tar.gz"
         PLATFORM_NAME="Linux (arm64)"
+    elif [ "$ARCH" = "armv7l" ] || [ "$ARCH" = "armv6l" ] || [ "$ARCH" = "armhf" ]; then
+        FILE="MovieBox_Linux_armv7.tar.gz"
+        PLATFORM_NAME="Linux (armv7)"
     else
-        log_error "Unsupported Linux architecture ($ARCH). Only x86_64 and arm64 are supported."
+        log_error "Unsupported Linux architecture ($ARCH). Only x86_64, arm64 and armv7 are supported."
         exit 1
     fi
 elif case "$OS" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
     log_error "Windows environment detected ($OS)."
     printf "\n  %bℹ%b Please use the official Windows PowerShell installer:\n" "$C_SAPPHIRE" "$C_RESET" >&2
-    printf "    %birm https://raw.githubusercontent.com/%s/main/install.ps1 | iex%b\n\n" "$C_BOLD" "$REPO" "$C_RESET" >&2
+    printf "    %birm https://github.com/%s/releases/latest/download/install.ps1 | iex%b\n\n" "$C_BOLD" "$REPO" "$C_RESET" >&2
     exit 1
 else
     log_error "Unsupported Operating System ($OS)."
@@ -433,13 +452,13 @@ resolve_version() {
     fi
 
     local release_header
-    release_header=$(curl -fsSI "https://github.com/$REPO/releases/latest" 2>/dev/null || true)
+    release_header=$(curl -fsSI --connect-timeout 5 --max-time 15 "https://github.com/$REPO/releases/latest" 2>/dev/null || true)
     local tag=""
     if [ -n "$release_header" ]; then
         tag=$(printf "%s" "$release_header" | grep -i '^location:' | awk -F '/' '{print $NF}' | tr -d '\r\n')
     fi
     if [ -z "$tag" ]; then
-        tag=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null | grep '"tag_name":' | head -1 | awk -F '"' '{print $4}' || true)
+        tag=$(curl -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null | grep '"tag_name":' | head -1 | awk -F '"' '{print $4}' || true)
     fi
     if [ -z "$tag" ]; then
         log_error "Could not resolve latest release version from GitHub."
@@ -458,7 +477,7 @@ if [ -z "$TARGET_VERSION" ]; then
     exit 1
 fi
 
-log_success "[1/4] Environment ready ($PLATFORM_NAME • $TARGET_VERSION)"
+log_success "[1/4] $PLATFORM_NAME ($TARGET_VERSION)"
 
 if [ -n "$CUSTOM_DIR" ]; then
     INSTALL_DIR="$CUSTOM_DIR"
@@ -476,13 +495,15 @@ if [ -n "$EXISTING_BIN" ] && [ -x "$EXISTING_BIN" ]; then
     CURRENT_VERSION=${CURRENT_VERSION:-unknown}
 
     if [ "v$CURRENT_VERSION" = "$TARGET_VERSION" ] && [ "$FORCE" -eq 0 ]; then
-        if [ "$IS_TTY" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+        if [ "$YES" -eq 1 ]; then
+            log_step "Reinstalling (--yes)..."
+        elif [ "$QUIET" -eq 0 ] && [ "$IS_TTY" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
             printf "\n  %b%s%b %b%s%b\n" "$C_YELLOW" "ℹ" "$C_RESET" "$C_TEXT" "MovieBox-TUI $TARGET_VERSION is already installed at $EXISTING_BIN." "$C_RESET"
             printf "  Choose an action: [1] Reinstall  [2] Uninstall  [3] Exit: "
             if [ -e /dev/tty ]; then
-                read -r user_choice </dev/tty 2>/dev/null || user_choice="3"
+                read -t 30 -r user_choice </dev/tty 2>/dev/null || user_choice="3"
             else
-                read -r user_choice || user_choice="3"
+                read -t 30 -r user_choice || user_choice="3"
             fi
             case "$user_choice" in
                 1)
@@ -503,14 +524,41 @@ if [ -n "$EXISTING_BIN" ] && [ -x "$EXISTING_BIN" ]; then
     fi
 fi
 
+if [ -n "${MOVIEBOX_RELEASE_URL:-}" ]; then
+    case "${MOVIEBOX_RELEASE_URL}" in
+        https://?*) ;;
+        http://*)
+            if ! printf '%s' "${MOVIEBOX_RELEASE_URL}" | grep -Eq '^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/|$)'; then
+                log_error "MOVIEBOX_RELEASE_URL must use https:// (loopback http://127.0.0.1 or http://localhost allowed for local mirrors)."
+                exit 1
+            fi
+            ;;
+        *)
+            log_error "MOVIEBOX_RELEASE_URL must use https:// (loopback http://127.0.0.1 or http://localhost allowed for local mirrors)."
+            exit 1
+            ;;
+    esac
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
     log_success "[Dry Run] Target package: $FILE"
-    log_success "[Dry Run] Target install directory: $APP_PATH"
+    log_success "[Dry Run] Target install path: $APP_PATH"
     log_success "[Dry Run] All preflight checks passed."
     exit 0
 fi
 
 TMP_DIR=$(mktemp -d)
+
+AVAIL_KB=$(df -k "$TMP_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+case "$AVAIL_KB" in
+    ''|*[!0-9]*) ;;
+    *)
+        if [ "$AVAIL_KB" -lt 65536 ]; then
+            log_error "Not enough free disk space (need ~64 MB free in ${TMPDIR:-/tmp})."
+            exit 1
+        fi
+        ;;
+esac
 
 if [ -n "${MOVIEBOX_RELEASE_URL:-}" ]; then
     URL="${MOVIEBOX_RELEASE_URL%/}/$FILE"
@@ -519,9 +567,23 @@ else
     URL="https://github.com/$REPO/releases/download/$TARGET_VERSION/$FILE"
     CHECKSUM_URL="https://github.com/$REPO/releases/download/$TARGET_VERSION/SHA256SUMS"
 fi
+SIG_URL="${CHECKSUM_URL%SHA256SUMS}SHA256SUMS.sig"
 
 download_files() {
-    if ! curl -fsSL "$URL" -o "$TMP_DIR/$FILE"; then
+    curl -fsSL --retry 3 --connect-timeout 10 --speed-limit 1024 --speed-time 20 "$CHECKSUM_URL" -o "$TMP_DIR/SHA256SUMS" &
+    local sums_pid=$!
+    curl -fsSL --retry 3 --connect-timeout 10 --speed-limit 1024 --speed-time 20 "$SIG_URL" -o "$TMP_DIR/SHA256SUMS.sig" &
+    local sig_pid=$!
+
+    local ok=1
+    if [ "$IS_TTY" -eq 1 ] && [ "$QUIET" -eq 0 ]; then
+        curl -fSL --progress-bar --retry 3 --connect-timeout 10 --speed-limit 1024 --speed-time 20 "$URL" -o "$TMP_DIR/$FILE" || ok=0
+    else
+        curl -fsSL --retry 3 --connect-timeout 10 --speed-limit 1024 --speed-time 20 "$URL" -o "$TMP_DIR/$FILE" || ok=0
+    fi
+    wait "$sums_pid" || ok=0
+    wait "$sig_pid" || ok=0
+    if [ "$ok" -ne 1 ]; then
         if [ "$IS_TERMUX" -eq 1 ]; then
             printf "\n" >&2
             log_error "Failed to download $FILE."
@@ -531,7 +593,77 @@ download_files() {
         fi
         return 1
     fi
-    curl -fsSL "$CHECKSUM_URL" -o "$TMP_DIR/SHA256SUMS"
+}
+
+resolve_openssl_rawin() {
+    local candidate
+    for candidate in \
+        "$(command -v openssl 2>/dev/null || true)" \
+        "/opt/homebrew/opt/openssl@3/bin/openssl" \
+        "/usr/local/opt/openssl@3/bin/openssl"; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            if "$candidate" version 2>/dev/null | grep -q '^OpenSSL '; then
+                printf '%s' "$candidate"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+verify_signature() {
+    local openssl_bin
+    openssl_bin=$(resolve_openssl_rawin || true)
+    if [ -z "$openssl_bin" ]; then
+        local install_cmd=""
+        if [ "$OS" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+            install_cmd="HOMEBREW_NO_ENV_HINTS=1 brew install -q openssl@3"
+        elif [ "$IS_TERMUX" -eq 1 ] && command -v pkg >/dev/null 2>&1; then
+            install_cmd="pkg install -y openssl"
+        elif command -v apt-get >/dev/null 2>&1; then
+            install_cmd="sudo apt-get update -qq && sudo apt-get install -y -qq openssl"
+        fi
+        if [ -n "$install_cmd" ] && { [ "$YES" -eq 1 ] || { [ "$QUIET" -eq 0 ] && [ -e /dev/tty ]; }; }; then
+            local do_install=0
+            if [ "$YES" -eq 1 ]; then
+                do_install=1
+            else
+                [ "$QUIET" -eq 0 ] && [ "$IS_TTY" -eq 1 ] && printf "\r\033[2K"
+                printf "\n  %bℹ%b OpenSSL 3+ is required to verify the release signature.\n" "$C_SAPPHIRE" "$C_RESET" >&2
+                printf "  Install via '%s'? [Y/n]: " "$install_cmd" >&2
+                local ans=""
+                read -t 30 -r ans </dev/tty 2>/dev/null || ans="n"
+                case "$ans" in
+                    ""|y|Y|yes|YES) do_install=1 ;;
+                esac
+            fi
+            if [ "$do_install" -eq 1 ]; then
+                log_step "Installing OpenSSL..."
+                sh -c "$install_cmd" >/dev/null || true
+                openssl_bin=$(resolve_openssl_rawin || true)
+            fi
+        fi
+    fi
+    if [ -z "$openssl_bin" ]; then
+        [ "$QUIET" -eq 0 ] && [ "$IS_TTY" -eq 1 ] && printf "\r\033[2K"
+        log_error "openssl (OpenSSL 3) is required to verify the release signature; refusing to install unverified."
+        printf "  %bℹ%b Install openssl and re-run, e.g.:\n" "$C_SAPPHIRE" "$C_RESET" >&2
+        if [ "$OS" = "Darwin" ]; then
+            printf "    %bbrew install openssl@3%b\n" "$C_BOLD" "$C_RESET" >&2
+        elif [ "$IS_TERMUX" -eq 1 ]; then
+            printf "    %bpkg install -y openssl%b\n" "$C_BOLD" "$C_RESET" >&2
+        else
+            printf "    %bsudo apt install -y openssl%b (Debian/Ubuntu) or your distro equivalent\n" "$C_BOLD" "$C_RESET" >&2
+        fi
+        return 1
+    fi
+    cat > "$TMP_DIR/pub.pem" <<'EOF'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAlkMco1qVCU7q0MvdwoyourWFww2SSh2pFo6+IktBtfw=
+-----END PUBLIC KEY-----
+EOF
+    "$openssl_bin" enc -base64 -d -A -in "$TMP_DIR/SHA256SUMS.sig" -out "$TMP_DIR/sig.raw" >/dev/null 2>&1 || return 1
+    "$openssl_bin" pkeyutl -verify -rawin -pubin -inkey "$TMP_DIR/pub.pem" -in "$TMP_DIR/SHA256SUMS" -sigfile "$TMP_DIR/sig.raw" >/dev/null 2>&1
 }
 
 run_spinner "[2/4] Downloading $FILE" download_files || exit 1
@@ -558,8 +690,17 @@ verify_checksum() {
     [ "$actual_sha" = "$expected_sha" ]
 }
 
-run_spinner "[3/4] Verifying SHA256 checksum" verify_checksum || exit 1
-log_success "[3/4] Cryptographic checksum verified"
+verify_all() {
+    if [ -z "${MOVIEBOX_RELEASE_URL:-}" ] \
+        && ! grep -Fxq "# release $TARGET_VERSION" "$TMP_DIR/SHA256SUMS"; then
+        log_error "Signed checksums are not bound to $TARGET_VERSION; refusing to install."
+        return 1
+    fi
+    verify_checksum && verify_signature
+}
+
+run_spinner "[3/4] Verifying checksum and release signature" verify_all || exit 1
+log_success "[3/4] Verified checksum and signature"
 
 mkdir -p "$INSTALL_DIR" 2>/dev/null || true
 if [ ! -w "$INSTALL_DIR" ] && [ ! -w "$(dirname "$INSTALL_DIR")" ]; then
@@ -569,25 +710,39 @@ if [ ! -w "$INSTALL_DIR" ] && [ ! -w "$(dirname "$INSTALL_DIR")" ]; then
 fi
 
 install_binary() {
-    tar -xzf "$TMP_DIR/$FILE" -C "$TMP_DIR"
-    if [ ! -f "$TMP_DIR/$BIN_NAME" ]; then
+    local staged="$INSTALL_DIR/.${BIN_NAME}.new.$$"
+    if ! tar -xzOf "$TMP_DIR/$FILE" "./$BIN_NAME" > "$staged" 2>/dev/null \
+        && ! tar -xzOf "$TMP_DIR/$FILE" "$BIN_NAME" > "$staged" 2>/dev/null; then
+        rm -f "$staged"
         return 1
     fi
-
-    rm -f "$APP_PATH"
-    cp "$TMP_DIR/$BIN_NAME" "$APP_PATH"
-    chmod 755 "$APP_PATH"
+    if [ ! -s "$staged" ]; then
+        rm -f "$staged"
+        return 1
+    fi
+    chmod 755 "$staged" || { rm -f "$staged"; return 1; }
+    if ! run_with_timeout 10 "$staged" --version >/dev/null 2>&1; then
+        rm -f "$staged"
+        return 1
+    fi
+    if [ -f "$APP_PATH" ]; then
+        cp "$APP_PATH" "$APP_PATH.old" 2>/dev/null || true
+    fi
+    mv -f "$staged" "$APP_PATH"
 }
 
 run_spinner "[4/4] Installing binary to $INSTALL_DIR" install_binary || exit 1
-log_success "[4/4] Binary installed to $APP_PATH"
+log_success "[4/4] Installed binary"
 
 if [ "$DRY_RUN" -eq 0 ]; then
     set +e
-    smoke_output=$("$APP_PATH" --version 2>&1)
+    smoke_output=$(run_with_timeout 10 "$APP_PATH" --version 2>&1)
     smoke_status=$?
     set -e
     if [ "$smoke_status" -ne 0 ]; then
+        if [ -f "$APP_PATH.old" ]; then
+            cp "$APP_PATH.old" "$APP_PATH" 2>/dev/null && log_warn "Restored previous binary from $APP_PATH.old"
+        fi
         log_error "Installed binary failed execution smoke test ($APP_PATH, exit code $smoke_status):"
         if [ -n "$smoke_output" ]; then
             printf "  %s\n" "$smoke_output" >&2
@@ -597,6 +752,9 @@ if [ "$DRY_RUN" -eq 0 ]; then
         if [ "$IS_TERMUX" -eq 1 ]; then
             printf "\n  %bℹ%b If Termux rejects the binary, install via cargo:\n" "$C_SAPPHIRE" "$C_RESET" >&2
             printf "    %bpkg install -y rust clang && cargo install moviebox-tui --locked%b\n\n" "$C_BOLD" "$C_RESET" >&2
+        elif [ "$OS" = "Darwin" ]; then
+            printf "\n  %bℹ%b If macOS rejects the binary (older macOS or Gatekeeper), install via cargo:\n" "$C_SAPPHIRE" "$C_RESET" >&2
+            printf "    %bcargo install moviebox-tui --locked%b\n\n" "$C_BOLD" "$C_RESET" >&2
         elif [ "$OS" = "Linux" ] && { [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; }; then
             printf "\n  %bℹ%b If your Linux distribution kernel or environment rejects the binary, install via cargo:\n" "$C_SAPPHIRE" "$C_RESET" >&2
             printf "    %bcargo install moviebox-tui --locked%b\n\n" "$C_BOLD" "$C_RESET" >&2
@@ -605,42 +763,76 @@ if [ "$DRY_RUN" -eq 0 ]; then
     fi
 fi
 SHELL_MODIFIED=""
-if [ "$NO_MODIFY_PATH" -eq 0 ]; then
-    if ! echo "$PATH" | tr ':' '\n' | grep -Fqx "$INSTALL_DIR"; then
-        CURRENT_SHELL=$(basename "${SHELL:-bash}")
-        RC_FILE=""
-        case "$CURRENT_SHELL" in
-            zsh)
-                RC_FILE="$HOME/.zshrc"
-                ;;
-            bash)
-                if [ -f "$HOME/.bashrc" ]; then
-                    RC_FILE="$HOME/.bashrc"
-                elif [ -f "$HOME/.bash_profile" ]; then
-                    RC_FILE="$HOME/.bash_profile"
-                else
-                    RC_FILE="$HOME/.bashrc"
-                fi
-                ;;
-            fish)
-                RC_FILE="$HOME/.config/fish/config.fish"
-                ;;
-        esac
+ACTIVATION_RC=""
+UNSUPPORTED_SHELL=""
+PATH_IN_CURRENT=0
+if echo "$PATH" | tr ':' '\n' | grep -Fqx "$INSTALL_DIR" 2>/dev/null; then
+    PATH_IN_CURRENT=1
+fi
 
-        if [ -n "$RC_FILE" ]; then
-            mkdir -p "$(dirname "$RC_FILE")"
-            if [ -f "$RC_FILE" ] && grep -Fq -- "$INSTALL_DIR" "$RC_FILE"; then
-                :
-            else
-                if [ "$CURRENT_SHELL" = "fish" ]; then
-                    printf "\nfish_add_path %s\n" "$INSTALL_DIR" >> "$RC_FILE"
-                else
-                    printf "\nexport PATH=\"%s:\$PATH\"\n" "$INSTALL_DIR" >> "$RC_FILE"
-                fi
-                SHELL_MODIFIED="$RC_FILE"
-            fi
-        fi
+detect_shell() {
+    local detected=""
+    if command -v ps >/dev/null 2>&1; then
+        detected=$(ps -p "$PPID" -o comm= 2>/dev/null | awk '{print $1}' | sed 's/^-//' | sed 's/.*\///' || true)
     fi
+    case "$detected" in
+        zsh|bash|fish|nu|xonsh|tcsh) printf '%s' "$detected"; return 0 ;;
+    esac
+    basename "${SHELL:-bash}"
+}
+
+ensure_path_line() {
+    local rc_file="$1" line="$2"
+    mkdir -p "$(dirname "$rc_file")" 2>/dev/null || return 0
+    if ! touch "$rc_file" 2>/dev/null; then
+        log_warn "Could not write $rc_file (PATH not updated there)."
+        return 0
+    fi
+    if grep -Fxq -- "$line" "$rc_file"; then
+        return 0
+    fi
+    if printf "\n%s\n" "$line" >> "$rc_file"; then
+        printf '%s' "$rc_file"
+    fi
+}
+
+note_shell_modified() {
+    if [ -n "$SHELL_MODIFIED" ]; then
+        SHELL_MODIFIED="$SHELL_MODIFIED, $1"
+    else
+        SHELL_MODIFIED="$1"
+    fi
+}
+
+if [ "$NO_MODIFY_PATH" -eq 0 ]; then
+    CURRENT_SHELL="$(detect_shell)"
+
+    ESCAPED_BASH=$(printf '%s' "$INSTALL_DIR" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g')
+    ESCAPED_FISH=$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")
+    BASH_LINE="export PATH=\"$ESCAPED_BASH:\$PATH\""
+    FISH_LINE="fish_add_path '$ESCAPED_FISH'"
+
+    changed_rc=""
+    case "$CURRENT_SHELL" in
+        zsh)
+            changed_rc="$(ensure_path_line "$HOME/.zshrc" "$BASH_LINE")"
+            ACTIVATION_RC="$HOME/.zshrc"
+            ;;
+        bash)
+            changed_rc="$(ensure_path_line "$HOME/.bashrc" "$BASH_LINE")"
+            ACTIVATION_RC="$HOME/.bashrc"
+            if [ -n "$changed_rc" ]; then note_shell_modified "$changed_rc"; fi
+            changed_rc="$(ensure_path_line "$HOME/.bash_profile" "$BASH_LINE")"
+            ;;
+        fish)
+            changed_rc="$(ensure_path_line "$HOME/.config/fish/config.fish" "$FISH_LINE")"
+            ACTIVATION_RC="$HOME/.config/fish/config.fish"
+            ;;
+        *)
+            UNSUPPORTED_SHELL="$CURRENT_SHELL"
+            ;;
+    esac
+    if [ -n "$changed_rc" ]; then note_shell_modified "$changed_rc"; fi
 fi
 
 PLAYER_DETECTED=""
@@ -662,24 +854,24 @@ else
     fi
 fi
 printf "\n"
-printf "  %b✔ MovieBox-Tui %s successfully installed!%b\n\n" "$C_GREEN" "$TARGET_VERSION" "$C_RESET"
-printf "  %b•%b %bBinary:%b  %b%s%b\n" "$C_MUTED" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_TEXT" "$APP_PATH" "$C_RESET"
+printf "  %bBinary%b   %b%s%b\n" "$C_MUTED" "$C_RESET" "$C_TEXT" "$APP_PATH" "$C_RESET"
 
 if [ -n "$PLAYER_DETECTED" ]; then
-    printf "  %b•%b %bPlayer:%b  %b%s (ready)%b\n" "$C_MUTED" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_GREEN" "$PLAYER_DETECTED" "$C_RESET"
+    printf "  %bPlayer%b   %b%s (ready)%b\n" "$C_MUTED" "$C_RESET" "$C_GREEN" "$PLAYER_DETECTED" "$C_RESET"
 elif [ "$IS_TERMUX" -eq 1 ]; then
-    printf "  %b•%b %bPlayer:%b  %bNone detected (run 'pkg install -y termux-tools')%b\n" "$C_MUTED" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_SAPPHIRE" "$C_RESET"
+    printf "  %bPlayer%b   %bNone detected (pkg install -y termux-tools)%b\n" "$C_MUTED" "$C_RESET" "$C_SAPPHIRE" "$C_RESET"
 else
-    printf "  %b•%b %bPlayer:%b  %bNone detected (mpv, VLC, or IINA recommended)%b\n" "$C_MUTED" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_SAPPHIRE" "$C_RESET"
+    printf "  %bPlayer%b   %bNone detected (mpv, VLC, or IINA recommended)%b\n" "$C_MUTED" "$C_RESET" "$C_SAPPHIRE" "$C_RESET"
 fi
 
 if [ -n "$SHELL_MODIFIED" ]; then
-    printf "  %b•%b %bShell:%b   %bPATH added to %s%b\n" "$C_MUTED" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_LAVENDER" "$SHELL_MODIFIED" "$C_RESET"
+    printf "  %bShell%b    %bPATH added to %s%b\n" "$C_MUTED" "$C_RESET" "$C_LAVENDER" "$SHELL_MODIFIED" "$C_RESET"
 fi
 
+if [ "$PATH_IN_CURRENT" -eq 1 ]; then
+    printf "  %bRun%b      %bmoviebox-tui%b\n" "$C_MUTED" "$C_RESET" "$C_GREEN" "$C_RESET"
+fi
 printf "\n"
-printf "  %bTo start streaming:%b\n" "$C_TEXT" "$C_RESET"
-printf "    %b$ moviebox-tui%b\n\n" "$C_GREEN" "$C_RESET"
 
 if [ -z "$PLAYER_DETECTED" ]; then
     if [ "$IS_TERMUX" -eq 1 ]; then
@@ -692,6 +884,14 @@ elif [ "$IS_TERMUX" -eq 1 ]; then
     printf "  %bℹ%b Streams will open in your default Android video player (VLC, MX Player, or Just Player).\n\n" "$C_SAPPHIRE" "$C_RESET"
 fi
 
-if [ -n "$SHELL_MODIFIED" ]; then
-    printf "  %bℹ%b Run %b'source %s'%b or restart your terminal to reload PATH.\n\n" "$C_SAPPHIRE" "$C_RESET" "$C_BOLD" "$SHELL_MODIFIED" "$C_RESET"
+if [ "$PATH_IN_CURRENT" -eq 0 ] && [ "$NO_MODIFY_PATH" -eq 0 ]; then
+    if [ -n "$UNSUPPORTED_SHELL" ]; then
+        printf "  %bℹ%b Shell '%s' detected: add %b%s%b to your PATH in its configuration,\n" "$C_SAPPHIRE" "$C_RESET" "$UNSUPPORTED_SHELL" "$C_BOLD" "$INSTALL_DIR" "$C_RESET"
+        printf "    or run the binary by full path: %b%s%b\n\n" "$C_BOLD" "$APP_PATH" "$C_RESET"
+    elif [ -n "$ACTIVATION_RC" ]; then
+        printf "  %bℹ%b %b%s%b is not on this shell's PATH yet. Open a new terminal,\n" "$C_SAPPHIRE" "$C_RESET" "$C_BOLD" "$INSTALL_DIR" "$C_RESET"
+        printf "    or run: %bsource %s%b\n\n" "$C_BOLD" "$ACTIVATION_RC" "$C_RESET"
+    else
+        printf "  %bℹ%b Open a new terminal to reload PATH (or run %b%s%b directly).\n\n" "$C_SAPPHIRE" "$C_RESET" "$C_BOLD" "$APP_PATH" "$C_RESET"
+    fi
 fi

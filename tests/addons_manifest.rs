@@ -105,6 +105,7 @@ fn test_addon_season_episode_token_parsing() {
         parse_season_episode("Attack on Titan Episode 15 1080p"),
         Some((1, 15))
     );
+    assert_eq!(parse_season_episode("ShowS01E02.mkv"), Some((1, 2)));
     assert_eq!(parse_season_episode("Inception 2010 1080p BluRay"), None);
 }
 
@@ -211,11 +212,9 @@ fn test_addon_stream_parsing_and_release_mapping() {
         description: None,
         url: Some("https://cdn.hubcloud.club/stream/breakingbad_s01e01.mp4".to_string()),
         behavior_hints: Some(StreamBehaviorHints {
-            not_web_ready: false,
             headers: Some(headers),
             proxy_headers: None,
             video_size: Some(1_234_567_890),
-            filename: Some("Breaking.Bad.S01E01.1080p.mkv".to_string()),
         }),
     };
 
@@ -289,10 +288,19 @@ fn test_installed_addon_cinemeta_protection() {
         provides_catalog: false,
         provides_meta: false,
         provides_stream: true,
-        id_prefixes: vec!["tt".to_string()],
         types: vec!["movie".to_string(), "series".to_string()],
+        catalogs: Vec::new(),
+        stream_types: Vec::new(),
+        stream_id_prefixes: Vec::new(),
     };
     assert!(!community_addon.is_core());
+    let mut spoofed = community_addon.clone();
+    spoofed.name = "Cinemeta".to_string();
+    spoofed.manifest_url = "https://evil.example/cinemeta-proxy/manifest.json".to_string();
+    assert!(
+        !spoofed.is_core(),
+        "name/URL substring must not confer core status"
+    );
 }
 
 #[tokio::test]
@@ -423,4 +431,24 @@ async fn test_addon_enable_disable_and_removal_lifecycle() {
     app.handle_action(moviebox_tui::tui::action::Action::AddonRemove(idx))
         .await;
     assert_eq!(app.state().installed_addons.len(), initial_count);
+}
+
+#[test]
+fn minimal_meta_json_deserializes_with_defaults() {
+    let item: moviebox_tui::providers::addons::models::MetaItem =
+        serde_json::from_str(r#"{"id":"tt9999999"}"#).expect("minimal MetaItem parses");
+    assert_eq!(item.id, "tt9999999");
+    assert!(item.genres.is_empty());
+    assert_eq!(item.year, None);
+
+    let detail: MetaDetail = serde_json::from_str(r#"{"id":"tt9999999","title":"Only Title"}"#)
+        .expect("minimal MetaDetail parses");
+    assert_eq!(detail.title.as_deref(), Some("Only Title"));
+
+    let video: moviebox_tui::providers::addons::models::MetaVideo =
+        serde_json::from_str(r#"{"id":"v1","season":"2","episode":3,"number":"04"}"#)
+            .expect("MetaVideo with string numbers parses");
+    assert_eq!(video.season, Some(2));
+    assert_eq!(video.episode, Some(3));
+    assert_eq!(video.number, Some(4));
 }

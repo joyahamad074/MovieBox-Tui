@@ -1,6 +1,6 @@
 //! Developer exploration tool: prints the *shape* of live provider responses.
 //! Never prints header values, cookies or signed query strings.
-use moviebox_tui::providers::{Provider, ReleaseProvider};
+use moviebox_tui::providers::moviebox::client::MovieBoxClient;
 
 fn redact(url: &str) -> String {
     moviebox_tui::logging::sanitize_url(url)
@@ -14,8 +14,7 @@ async fn main() {
     match mode {
         "home" => {
             let tab = args.get(2).cloned().unwrap_or_default();
-            let json = service
-                .client
+            let json = MovieBoxClient::new()
                 .get_homepage(&tab, 1)
                 .await
                 .expect("homepage");
@@ -70,8 +69,7 @@ async fn main() {
         }
         "rawhome" => {
             let tab = args.get(2).cloned().unwrap_or_default();
-            let json = service
-                .client
+            let json = MovieBoxClient::new()
                 .get_homepage(&tab, 1)
                 .await
                 .expect("homepage");
@@ -123,21 +121,7 @@ async fn main() {
                 ),
                 Err(e) => println!("details ERR {e:?}"),
             }
-            let releases = match provider {
-                moviebox_tui::providers::ProviderKind::MovieBox => {
-                    service.client.episode_streams(id, se, ep).await
-                }
-                moviebox_tui::providers::ProviderKind::FourKHdHub => {
-                    match service.fourk_client.as_ref() {
-                        Some(c) => ReleaseProvider::episode_streams(c, id, se, ep).await,
-                        None => Err("no 4k".into()),
-                    }
-                }
-                moviebox_tui::providers::ProviderKind::Dramachi => {
-                    ReleaseProvider::episode_streams(&service.dramachi_client, id, se, ep).await
-                }
-                _ => Err("unsupported in explore".into()),
-            };
+            let releases = service.episode_streams_typed(provider, id, se, ep).await;
             match releases {
                 Ok(rels) => {
                     for r in &rels {
@@ -175,7 +159,7 @@ async fn main() {
                     };
                     if let Some(m) = chosen.and_then(|r| r.mirrors.first()) {
                         {
-                            let mut req = service.client.http_client().get(&m.resolver_url);
+                            let mut req = service.http_client().get(&m.resolver_url);
                             for (k, v) in &m.headers {
                                 req = req.header(k, v);
                             }
@@ -222,5 +206,4 @@ async fn main() {
         }
         _ => println!("usage: explore home|rawhome|search <prov> <q>|streams <prov> <id> [se ep]"),
     }
-    let _ = Provider::capabilities(&service.client);
 }

@@ -7,6 +7,35 @@ use crate::tui::{
 
 impl App {
     pub(super) async fn handle_requests(&mut self, action: Action) -> Option<()> {
+        match &action {
+            Action::Suggest(..)
+            | Action::SuggestSuccess(..)
+            | Action::SelectSuggestion { .. }
+            | Action::Search { .. }
+            | Action::FetchHomepage { .. }
+            | Action::SelectBrowse(..)
+            | Action::SelectAddonCatalog(..)
+            | Action::SearchSuccess { .. }
+            | Action::SearchFailure(..)
+            | Action::HomepageSuccess { .. }
+            | Action::HomepageFailure(..) => self.handle_search_requests(action).await,
+            Action::FetchDetails(..)
+            | Action::FetchPreview(..)
+            | Action::PreviewSuccess(..)
+            | Action::PosterSuccess(..)
+            | Action::SearchPosterLoaded(..)
+            | Action::PreviewFailure(..) => self.handle_preview_requests(action).await,
+            Action::DetailsSuccess(..) | Action::DetailsFailure(..) => {
+                self.handle_details_requests(action).await
+            }
+            Action::InitStreamPool(..)
+            | Action::FetchEpisodeStreams { .. }
+            | Action::EpisodeStreamsReady(..)
+            | Action::EpisodeStreamsFailed(..) => self.handle_stream_requests(action).await,
+            _ => None,
+        }
+    }
+    async fn handle_search_requests(&mut self, action: Action) -> Option<()> {
         match action {
             Action::Suggest(query) => {
                 self.state.active_suggest_request =
@@ -257,9 +286,43 @@ impl App {
                 let manifest_url = target.manifest_url.clone();
                 let r_type = target.r#type.clone();
                 let cat_id = target.catalog_id.clone();
+                let extra = self
+                    .state
+                    .installed_addons
+                    .iter()
+                    .find(|a| a.manifest_url == manifest_url)
+                    .and_then(|a| {
+                        a.catalogs
+                            .iter()
+                            .find(|c| c.r#type == r_type && c.id == cat_id)
+                    })
+                    .and_then(|catalog| {
+                        let required: Vec<(&str, &str)> = catalog
+                            .extra
+                            .iter()
+                            .filter(|e| e.is_required)
+                            .filter_map(|e| {
+                                e.options
+                                    .as_ref()
+                                    .and_then(|opts| opts.first())
+                                    .map(|first| (e.name.as_str(), first.as_str()))
+                            })
+                            .collect();
+                        if required.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                required
+                                    .into_iter()
+                                    .map(|(k, v)| format!("{k}={v}"))
+                                    .collect::<Vec<_>>()
+                                    .join("&"),
+                            )
+                        }
+                    });
                 self.request_tasks.spawn_search(async move {
                     let result = service
-                        .fetch_addon_catalog(&manifest_url, &r_type, &cat_id)
+                        .fetch_addon_catalog(&manifest_url, &r_type, &cat_id, extra.as_deref())
                         .await;
                     match result {
                         Ok(items) => {
@@ -290,6 +353,10 @@ impl App {
                 items,
             } => {
                 if request_id != self.state.active_search_request {
+                    return None;
+                }
+                if query.is_empty() && self.state.active_addon_catalog.is_none() {
+                    self.state.is_loading = false;
                     return None;
                 }
                 if !self.context_is_current(context) || query != self.state.search_query.trim() {
@@ -328,8 +395,9 @@ impl App {
                     };
                     let release_year = item.year.clone().unwrap_or_default();
                     let cover_url = item.poster_url.clone();
-                    if let Some(existing) =
-                        self.state.search_results.iter_mut().find(|r| r.id == id)
+                    if page > 1
+                        && let Some(existing) =
+                            self.state.search_results.iter_mut().find(|r| r.id == id)
                     {
                         if existing.title.is_empty() {
                             existing.title = clean_title.to_string();
@@ -346,12 +414,14 @@ impl App {
                         || raw_lower.contains("[telugu]")
                         || raw_lower.contains("[english]");
 
-                    if is_dub
-                        && (self
+                    let dub_conflict_old = page > 1
+                        && self
                             .state
                             .search_results
                             .iter()
-                            .any(|r| r.title == clean_title && r.stype == stype)
+                            .any(|r| r.title == clean_title && r.stype == stype);
+                    if is_dub
+                        && (dub_conflict_old
                             || new_results
                                 .iter()
                                 .any(|r: &SearchResult| r.title == clean_title && r.stype == stype))
@@ -359,11 +429,19 @@ impl App {
                         continue;
                     }
 
-                    if self.state.search_results.iter().any(|r| {
-                        r.title == clean_title && r.release_year == release_year && r.stype == stype
-                    }) || new_results.iter().any(|r: &SearchResult| {
-                        r.title == clean_title && r.release_year == release_year && r.stype == stype
-                    }) {
+                    let title_conflict_old = page > 1
+                        && self.state.search_results.iter().any(|r| {
+                            r.title == clean_title
+                                && r.release_year == release_year
+                                && r.stype == stype
+                        });
+                    if title_conflict_old
+                        || new_results.iter().any(|r: &SearchResult| {
+                            r.title == clean_title
+                                && r.release_year == release_year
+                                && r.stype == stype
+                        })
+                    {
                         continue;
                     }
 
@@ -578,6 +656,9 @@ impl App {
                 if request_id != self.state.active_homepage_request {
                     return None;
                 }
+                if !self.state.is_homepage_mode {
+                    return None;
+                }
                 log::error!("discover failed: {err}");
                 self.state.is_loading = false;
                 self.state.has_search_settled = true;
@@ -589,13 +670,23 @@ impl App {
                 self.state
                     .set_status_default(format!("Discover failed: {}", err));
             }
-
+            _ => return None,
+        }
+        None
+    }
+    async fn handle_preview_requests(&mut self, action: Action) -> Option<()> {
+        match action {
             Action::FetchDetails(id, force_refresh) => {
                 let context = self.prepare_details_request(&id);
                 self.run_details_request(id, force_refresh, context);
             }
 
             Action::FetchPreview(id) => {
+                self.state.pending_preview = Some((id, std::time::Instant::now()));
+                return None;
+            }
+
+            Action::FetchPreviewNow(id) => {
                 self.state.active_preview_request =
                     self.state.active_preview_request.wrapping_add(1);
                 let request_id = self.state.active_preview_request;
@@ -615,7 +706,7 @@ impl App {
                                         .fetch_and_decode_cached_poster("iptv", &id2, &cover_url)
                                         .await
                                     {
-                                        tx.send(Action::SearchPosterLoaded(id2, Some(img))).ok();
+                                        tx.send(Action::SearchPosterLoaded(id2, Some(img), 0)).ok();
                                     }
                                 });
                             }
@@ -666,7 +757,7 @@ impl App {
                 let sender = self.action_sender.clone();
                 let id_clone = id.clone();
 
-                tokio::spawn(async move {
+                self.request_tasks.spawn_preview(async move {
                     if let Ok(Some(cached_disk)) = tokio::task::spawn_blocking({
                         let id_clone = id_clone.clone();
                         move || crate::cache::get_provider_details_cache_typed(prov, &id_clone)
@@ -777,14 +868,19 @@ impl App {
                 }
             }
 
-            Action::SearchPosterLoaded(id, img_opt) => {
-                self.state.in_flight_posters.remove(&id);
+            Action::SearchPosterLoaded(id, img_opt, generation) => {
+                let is_current =
+                    generation == 0 || self.state.poster_generations.get(&id) == Some(&generation);
+                if is_current {
+                    self.state.in_flight_posters.remove(&id);
+                    self.state.poster_generations.remove(&id);
+                }
                 if let Some(img) = img_opt {
                     self.state
                         .image_cache
                         .put(id.clone(), std::sync::Arc::clone(&img));
                     self.state.search_posters.put(id, img);
-                } else {
+                } else if is_current {
                     self.state.failed_posters.put(id, std::time::Instant::now());
                 }
             }
@@ -797,7 +893,12 @@ impl App {
                 self.state
                     .set_status_default(format!("Preview failed: {}", err));
             }
-
+            _ => return None,
+        }
+        None
+    }
+    async fn handle_details_requests(&mut self, action: Action) -> Option<()> {
+        match action {
             Action::DetailsSuccess(context, request_id, id, details) => {
                 let mut details = *details;
                 if request_id != self.state.active_details_request {
@@ -817,9 +918,7 @@ impl App {
                         || details
                             .dubs
                             .iter()
-                            .any(|d| d.subject_id == existing.id.value)
-                        || crate::providers::moviebox::clean_moviebox_title(&existing.title)
-                            == crate::providers::moviebox::clean_moviebox_title(&details.title);
+                            .any(|d| d.subject_id == existing.id.value);
 
                     if is_same_subject && existing.id.provider == details.id.provider {
                         if details.title.trim().is_empty()
@@ -967,18 +1066,36 @@ impl App {
                 }) {
                     default_season = history.season;
                     if history.completed {
-                        let current_season_eps = self
+                        let current_idx = self
                             .state
                             .available_seasons
                             .iter()
-                            .find(|s| s.number == history.season)
-                            .map(|s| s.episodes.len())
+                            .position(|s| s.number == history.season);
+                        let last_ep_num = current_idx
+                            .and_then(|idx| self.state.available_episode_numbers.get(idx))
+                            .and_then(|eps| eps.iter().max().copied())
                             .unwrap_or(0);
-                        if current_season_eps > 0 && history.episode >= current_season_eps {
-                            default_season = history.season.saturating_add(1);
-                            default_episode = 1;
+                        let next_season_exists = self
+                            .state
+                            .available_seasons
+                            .iter()
+                            .any(|s| s.number == history.season.saturating_add(1));
+                        if last_ep_num > 0 && history.episode >= last_ep_num {
+                            if next_season_exists {
+                                default_season = history.season.saturating_add(1);
+                                default_episode = 1;
+                            } else {
+                                default_episode = last_ep_num;
+                            }
                         } else {
                             default_episode = history.episode.saturating_add(1);
+                            if last_ep_num > 0
+                                && let Some(idx) = current_idx
+                                && let Some(eps) = self.state.available_episode_numbers.get(idx)
+                                && !eps.contains(&default_episode)
+                            {
+                                default_episode = last_ep_num;
+                            }
                         }
                     } else {
                         default_episode = history.episode;
@@ -1145,24 +1262,22 @@ impl App {
                     }
                 }
             }
-
+            _ => return None,
+        }
+        None
+    }
+    async fn handle_stream_requests(&mut self, action: Action) -> Option<()> {
+        match action {
             Action::InitStreamPool(subject_id) => {
                 self.state.is_loading = true;
                 self.state.is_fetching_streams = true;
                 self.state.has_streams_settled = false;
                 self.state.stream_error = None;
-                self.request_tasks.cancel_stream_pool_init();
-                self.action_sender
-                    .send(Action::StreamPoolInitialized(subject_id, Vec::new()))
-                    .ok();
-            }
-
-            Action::StreamPoolInitialized(subject_id, resolutions) => {
                 if Some(&subject_id) != self.state.active_subject_id.as_ref() {
                     return None;
                 }
                 let pool = crate::tui::state::SubjectStreamPool {
-                    available_resolutions: resolutions,
+                    available_resolutions: Vec::new(),
                     ..Default::default()
                 };
                 self.state.stream_pool.insert(subject_id.clone(), pool);
@@ -1271,7 +1386,7 @@ impl App {
 
                 if context.provider == ProviderKind::Addons {
                     let sender = self.action_sender.clone();
-                    let client = self.service.addon_client.clone();
+                    let service = self.service.clone();
                     let addons = self.state.installed_addons.clone();
                     let id = subject_id.clone();
                     let is_series = self
@@ -1297,11 +1412,20 @@ impl App {
                             return;
                         }
 
-                        let (releases, blocked_addons) =
-                            crate::providers::addons::aggregate_streams(
-                                &client, &addons, &id, season, episode, is_series,
-                            )
-                            .await;
+                        let (releases, blocked_addons) = match service
+                            .aggregate_addon_streams(&addons, &id, season, episode, is_series)
+                            .await
+                        {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                sender
+                                    .send(Action::EpisodeStreamsFailed(
+                                        context, request_id, id, season, episode, e,
+                                    ))
+                                    .ok();
+                                return;
+                            }
+                        };
 
                         if !blocked_addons.is_empty() {
                             sender
@@ -1352,53 +1476,12 @@ impl App {
                     || context.provider.is_bdix()
                 {
                     let sender = self.action_sender.clone();
-                    let fourk_client = self.service.fourk_client.clone();
-                    let dramachi_client = self.service.dramachi_client.clone();
-                    let circleftp_client = self.service.circleftp_client.clone();
-                    let dhakaflix_client = self.service.dhakaflix_client.clone();
+                    let service = self.service.clone();
                     let id = subject_id.clone();
                     self.request_tasks.spawn_streams(async move {
-                        let result = match context.provider {
-                            ProviderKind::FourKHdHub => {
-                                if let Some(client) = fourk_client.as_ref() {
-                                    crate::providers::ReleaseProvider::episode_streams(
-                                        client, &id, season, episode,
-                                    )
-                                    .await
-                                } else {
-                                    Err(crate::providers::models::ProviderError::Unavailable(
-                                        "4KHDHub provider is unavailable".to_string(),
-                                    ))
-                                }
-                            }
-                            ProviderKind::Dramachi => {
-                                crate::providers::ReleaseProvider::episode_streams(
-                                    &dramachi_client,
-                                    &id,
-                                    season,
-                                    episode,
-                                )
-                                .await
-                            }
-                            ProviderKind::BdixCircleFtp => {
-                                crate::providers::ReleaseProvider::episode_streams(
-                                    &circleftp_client,
-                                    &id,
-                                    season,
-                                    episode,
-                                )
-                                .await
-                            }
-                            _ => {
-                                crate::providers::ReleaseProvider::episode_streams(
-                                    &dhakaflix_client,
-                                    &id,
-                                    season,
-                                    episode,
-                                )
-                                .await
-                            }
-                        };
+                        let result = service
+                            .episode_streams(context.provider, &id, season, episode)
+                            .await;
                         match result {
                             Ok(releases) if !releases.is_empty() => {
                                 let id_clone = id.clone();
@@ -1471,15 +1554,14 @@ impl App {
                     }
                 }
 
-                let client = self.service.client.clone();
+                let service = self.service.clone();
                 let sender = self.action_sender.clone();
                 let id_clone = subject_id.clone();
 
                 self.request_tasks.spawn_streams(async move {
-                    match crate::providers::ReleaseProvider::episode_streams(
-                        &client, &id_clone, season, episode,
-                    )
-                    .await
+                    match service
+                        .episode_streams(ProviderKind::MovieBox, &id_clone, season, episode)
+                        .await
                     {
                         Ok(streams) => {
                             sender
@@ -1516,7 +1598,7 @@ impl App {
                     return None;
                 }
                 if !self.details_context_is_current(context, &subject_id)
-                    || Some(&subject_id) != self.state.active_subject_id.as_ref()
+                    || !self.subject_is_current_or_sibling(&subject_id)
                 {
                     return None;
                 }
@@ -1707,6 +1789,7 @@ impl App {
                                 .unwrap_or_default();
                             let season = self.state.selected_season;
                             let episode = self.state.selected_episode;
+                            let token_gen = self.state.provider_generation;
 
                             self.request_tasks.spawn_playback_resolve(async move {
                                 if let Ok(res) = service
@@ -1720,25 +1803,75 @@ impl App {
                                     .await
                                 {
                                     if pref.is_none() {
-                                        sender.send(Action::ShowDownloadSubtitlePopup(res)).ok();
+                                        sender
+                                            .send(Action::ShowDownloadSubtitlePopup(
+                                                res,
+                                                Box::new((
+                                                    token_gen,
+                                                    subject_id.clone(),
+                                                    season,
+                                                    episode,
+                                                )),
+                                            ))
+                                            .ok();
                                     } else if let Some(pref_lang) = pref.flatten() {
                                         let sub_url = res
                                             .into_iter()
                                             .find(|s| s.name == pref_lang)
                                             .map(|s| s.url);
-                                        sender.send(Action::DownloadStream(sub_url)).ok();
+                                        sender
+                                            .send(Action::DownloadStream(
+                                                sub_url,
+                                                Some(Box::new((
+                                                    token_gen,
+                                                    subject_id.clone(),
+                                                    season,
+                                                    episode,
+                                                ))),
+                                            ))
+                                            .ok();
                                     } else {
-                                        sender.send(Action::DownloadStream(None)).ok();
+                                        sender
+                                            .send(Action::DownloadStream(
+                                                None,
+                                                Some(Box::new((
+                                                    token_gen,
+                                                    subject_id.clone(),
+                                                    season,
+                                                    episode,
+                                                ))),
+                                            ))
+                                            .ok();
                                     }
                                 } else {
-                                    sender.send(Action::DownloadStream(None)).ok();
+                                    sender
+                                        .send(Action::DownloadStream(
+                                            None,
+                                            Some(Box::new((
+                                                token_gen,
+                                                subject_id.clone(),
+                                                season,
+                                                episode,
+                                            ))),
+                                        ))
+                                        .ok();
                                 }
                             });
                             return None;
                         }
                     }
 
-                    self.action_sender.send(Action::DownloadStream(None)).ok();
+                    self.action_sender
+                        .send(Action::DownloadStream(
+                            None,
+                            Some(Box::new((
+                                self.state.provider_generation,
+                                subject_id.clone(),
+                                target_se,
+                                target_ep,
+                            ))),
+                        ))
+                        .ok();
                 }
                 if self.state.auto_play_on_ready {
                     self.state.auto_play_on_ready = false;
@@ -1758,7 +1891,7 @@ impl App {
                     return None;
                 }
                 if !self.details_context_is_current(context, &subject_id)
-                    || Some(&subject_id) != self.state.active_subject_id.as_ref()
+                    || !self.subject_is_current_or_sibling(&subject_id)
                 {
                     return None;
                 }
@@ -1768,10 +1901,7 @@ impl App {
                     return None;
                 }
                 self.state.auto_play_on_ready = false;
-                self.state.is_waiting_for_download_stream = false;
-                self.state.download_queue.clear();
-                self.state.download_queue_total = 0;
-                self.state.season_subtitle_preference = None;
+                self.state.reset_download_queue();
                 self.state.is_loading = false;
                 self.state.is_fetching_streams = false;
                 self.state.has_streams_settled = true;

@@ -15,9 +15,9 @@ MovieBox-TUI searches and streams media across multiple independent providers.
 
 ## Switching Providers
 
-- **Cycle Provider**: Press **`Ctrl+P`** on the home screen to switch to the next provider.
-- **Provider Menu**: Click the provider badge in the search bar (or press `Enter` on it) to open the provider selection menu.
-- **Enable / Disable Providers**: Open `/settings` → **Content Modes** → **Streaming Sources** to toggle providers on or off.
+- Press `Ctrl+P` on the home screen to switch to the next provider.
+- Click the provider badge in the search bar (or press `Enter` on it) to open the provider selection menu.
+- Open `/settings` -> Content Modes -> Streaming Sources to toggle providers on or off.
 
 ## BDIX Network Detection
 
@@ -38,7 +38,7 @@ pub trait Provider: Send + Sync {
 }
 ```
 
-New providers implement `Provider` (and optionally `ReleaseProvider` for multi-mirror streams), then register in `src/service.rs`. Responses are automatically cached as MessagePack envelopes.
+New providers implement `Provider` (including `episode_streams` for multi-mirror releases), then register in `src/service.rs`. Responses are cached as MessagePack envelopes.
 
 ### MovieBox CDN Manifest & Failover Resolution
 

@@ -47,7 +47,7 @@ fn main() {
             if let Some(i) = mpd.find(attr) {
                 println!(
                     "{}",
-                    &mpd[i..(i + 60).min(mpd.len())].split('>').next().unwrap()
+                    mpd[i..(i + 60).min(mpd.len())].split('>').next().unwrap()
                 );
             }
         }

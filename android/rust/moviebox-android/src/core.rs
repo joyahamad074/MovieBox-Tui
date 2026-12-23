@@ -82,17 +82,17 @@ impl MovieBoxCore {
             .iter()
             .map(|&id| {
                 let kind = id.kind();
-                let caps = self.service.capabilities(kind);
+                let caps = capabilities(kind);
                 ProviderInfo {
                     id,
                     key: kind.cache_key().to_string(),
                     label: kind.label().to_string(),
                     enabled: provider_enabled(&config, kind),
-                    supports_search: caps.supports_search,
-                    supports_pagination: caps.supports_pagination,
-                    supports_series: caps.supports_series,
-                    supports_subtitles: caps.supports_subtitles,
-                    supports_home: caps.supports_homepage,
+                    supports_search: caps.search,
+                    supports_pagination: caps.pagination,
+                    supports_series: caps.series,
+                    supports_subtitles: caps.subtitles,
+                    supports_home: caps.homepage,
                     supports_suggestions: kind == ProviderKind::MovieBox,
                     requires_bdix_network: kind.is_bdix(),
                 }
@@ -469,6 +469,28 @@ fn initialise_process(config: &CoreConfig) -> Result<(), CoreError> {
 /// suppaftp traces raw control-channel commands, including `PASS <password>`.
 fn cap_log_level() {
     log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
+}
+
+/// What a provider can do, which the shared core no longer describes itself.
+struct Capabilities {
+    search: bool,
+    pagination: bool,
+    series: bool,
+    subtitles: bool,
+    homepage: bool,
+}
+
+fn capabilities(kind: ProviderKind) -> Capabilities {
+    Capabilities {
+        search: true,
+        pagination: matches!(kind, ProviderKind::MovieBox | ProviderKind::Dramachi),
+        series: true,
+        subtitles: matches!(
+            kind,
+            ProviderKind::MovieBox | ProviderKind::FourKHdHub | ProviderKind::Addons
+        ),
+        homepage: kind == ProviderKind::MovieBox,
+    }
 }
 
 fn provider_enabled(config: &Config, kind: ProviderKind) -> bool {
