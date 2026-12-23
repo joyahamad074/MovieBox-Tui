@@ -44,7 +44,7 @@ Pass with `-P<name>=<value>` or put them in `~/.gradle/gradle.properties`:
 | --- | --- | --- |
 | `moviebox.abis` | `arm64-v8a` | Comma-separated ABIs: `arm64-v8a`, `armeabi-v7a`, `x86_64` |
 | `moviebox.rustProfile` | `android-dev` | Cargo profile for the native library. `release` (fat LTO) is what release CI uses; `android-dev` builds much faster and uses less memory |
-| `moviebox.updateOwner` / `moviebox.updateRepo` | `mesamirh` / `MovieBox-Tui` | GitHub repository the in-app updater checks. Point it at your fork for personal builds |
+| `moviebox.updateOwner` / `moviebox.updateRepo` | `joyahamad074` / `MovieBox-Tui` (set in `android/gradle.properties`) | GitHub repository the in-app updater checks. Point it at your fork for personal builds |
 
 Example: an emulator-friendly build — `./gradlew assembleDebug -Pmoviebox.abis=arm64-v8a,x86_64`.
 
