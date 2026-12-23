@@ -5,27 +5,17 @@ on:
 permissions:
   contents: read
 jobs:
-  emulator:
+  peek:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 3
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with: { distribution: temurin, java-version: "21" }
-      - uses: dtolnay/rust-toolchain@stable
-        with: { toolchain: "1.90.0", targets: x86_64-linux-android }
-      - run: cargo install cargo-ndk --version 4.1.2 --locked
-      - uses: android-actions/setup-android@v4
       - run: |
-          sdkmanager --install "platforms;android-37.2" "build-tools;36.0.0" "ndk;29.0.14206865" "emulator" "platform-tools" "system-images;android-34;google_apis;x86_64" > /dev/null
-          sudo apt-get update -q && sudo apt-get install -yq ffmpeg > /dev/null
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-      - uses: gradle/actions/setup-gradle@v6
-        with: { cache-read-only: true }
-      - working-directory: android
-        run: ./gradlew --no-daemon :app:assembleDebug -Pmoviebox.abis=x86_64
-      - run: bash android/scripts/emulator-check.sh
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with: { name: emulator-check, path: shots, retention-days: 3 }
+          B=https://api.nodeobjects.com/
+          curl -s "$B?interface=search&q=Squid%20Game&filter=all&page=1" > s.json
+          for id in $(jq -r '.data[].id' s.json); do
+            echo "== $id"; curl -s "$B?interface=title_v2&id=$id" > t.json
+            jq -c 'del(.cast[3:]) | .album' t.json | cut -c1-900
+            jq -c '.cast[0:4], (.seasons|type), .seasons' t.json | cut -c1-900
+            jq -r '.. | .rip? // empty' t.json | head -2 | while read -r r; do
+              echo "-- $r"; curl -s -G "$B" -d interface=eplist --data-urlencode "season=$r" -d "id=$id" | jq -c '(.episode_list|type), .episode_list[0]?' | cut -c1-600; done
+          done
