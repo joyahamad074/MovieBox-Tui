@@ -393,6 +393,8 @@ impl MovieBoxCore {
         if !self.config.file_logging {
             return None;
         }
+        // Lines wait in a buffer until then.
+        moviebox_tui::logging::flush();
         let path = moviebox_tui::logging::log_file_path();
         path.exists().then(|| path.to_string_lossy().into_owned())
     }
