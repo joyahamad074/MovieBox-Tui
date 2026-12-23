@@ -35,6 +35,8 @@ P
 player() { adb shell "am start -n $pkg/io.github.movieboxtui.android.player.PlayerActivity --es playback_request '$1'" > /dev/null; }
 clip="/data/data/$pkg/files/clip.mp4"
 adb shell settings put system accelerometer_rotation 1
+adb shell settings put secure immersive_mode_confirmations confirmed
+for h in api6.aoneroom.com api3.aoneroom.com example.com; do adb shell "ping -c1 -W3 $h" 2>&1 | head -2; done
 adb logcat -c
 adb shell am start -n $pkg/io.github.movieboxtui.android.MainActivity; sleep 25; shot home
 echo "--- offline file"
@@ -65,7 +67,7 @@ adb shell input swipe 540 1900 540 900 400; sleep 2; shot online-scrolled2
 adb shell input tap 190 1500; sleep 30; shot after-similar-tap
 adb logcat -d > shots/logcat.txt
 grep -n "FATAL EXCEPTION\|ANR in" -A25 shots/logcat.txt | head -60
-adb shell "find /data/data/$pkg -name '*.log' -exec tail -n 40 {} \;" | cut -c1-300
+adb shell "find /data/data/$pkg/files | head -40; cat /data/data/$pkg/files/moviebox/data/logs/*" | cut -c1-400 | tail -120
 for x in shots/*.xml; do echo "== $x"; grep -o '\(text\|content-desc\)="[^"]\+"' "$x" | cut -d'"' -f2 | paste -sd'|' | cut -c1-900; done
 rm -f clip.mp4
 ffmpeg -loglevel error -y -pattern_type glob -i 'shots/*.png' -vf "scale='if(gt(a,1),640,300)':-2" -q:v 6 shots/s%02d.jpg

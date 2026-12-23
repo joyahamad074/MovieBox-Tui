@@ -80,6 +80,7 @@ impl log::Log for FileLogger {
             if let Some(writer) = state.writer.as_mut()
                 && writer.write_all(line.as_bytes()).is_ok()
             {
+                let _ = writer.flush();
                 state.size += line.len() as u64;
             }
         }

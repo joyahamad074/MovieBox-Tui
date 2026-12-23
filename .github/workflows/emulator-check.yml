@@ -29,3 +29,14 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with: { name: emulator-check, path: shots, retention-days: 3 }
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { toolchain: "1.90.0" }
+      - run: |
+          for h in api6 api5 api4 api4sg api3 api6sg; do echo "$h $(getent hosts $h.aoneroom.com | head -1) $(curl -sS -m 10 -o /dev/null -w '%{http_code}' https://$h.aoneroom.com/ 2>&1)"; done
+          for u in https://api.inmoviebox.com/ https://api.nodeobjects.com/ https://4khdhub.one/; do echo "$u $(curl -sSL -m 10 -o /dev/null -w '%{http_code}' $u 2>&1)"; done
+      - run: cargo test --test live_stream_verification --all-features --locked -- --ignored --nocapture test_live_moviebox_session test_live_dramachi test_live_fourkhdhub_movie 2>&1 | cut -c1-400 | tail -60
